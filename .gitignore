@@ -1,0 +1,45 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+.vite/
+*.tsbuildinfo
+
+# Private crates — never commit (may contain copyrighted audio)
+personal_crates/
+
+# Guard against stray audio or crate archives anywhere in the repo.
+# Only the demo archive belongs in public/. Match case on Linux as well.
+*.[mM][pP]3
+*.[mM]4[aAbBpP]
+*.[mM][pP]4
+*.[aA][aA][cC]
+*.[fF][lL][aA][cC]
+*.[wW][aA][vV]
+*.[wW][aA][vV][eE]
+*.[oO][gG][gGaA]
+*.[oO][pP][uU][sS]
+*.[wW][eE][bB][mM]
+*.[aA][iI][fF]
+*.[aA][iI][fF][fFcC]
+*.[wW][mM][aA]
+*.[mM][iI][dD]
+*.[mM][iI][dD][iI]
+*.[zZ][iI][pP]
+!public/demo-crate.zip
+
+# Env, logs, local settings
+.env
+.env.*
+*.local
+*.log
+npm-debug.log*
+.claude/settings.local.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json

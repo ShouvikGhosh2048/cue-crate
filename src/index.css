@@ -1,0 +1,136 @@
+@import "tailwindcss";
+
+:root {
+  /* Core 5-color listening-booth palette */
+  --felt-mat: #12211b;
+  --sleeve-paper: #eae8e1;
+  --sleeve-inset: #dfddd5;
+  --vinyl-ink: #171c19;
+  --obi-cobalt: #1e4ad9;
+
+  /* Semantic WCAG AA (>= 4.5:1) feedback tokens on both sleeve surfaces */
+  --stylus-red: #af3327;
+  --press-jade: #166b43;
+  --artist-ochre: #875500;
+
+  /* Derived structural tones */
+  --vinyl-ink-muted: #4b544f;
+  --sleeve-rule: #c8c5bb;
+  --sleeve-rule-strong: #79796f;
+  --obi-cobalt-hover: #173bb2;
+  --felt-mat-edge: #1b3128;
+
+  /* Type families */
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    min-height: 100%;
+    background-color: var(--felt-mat);
+    color: var(--vinyl-ink);
+    font-family: var(--font-body);
+    font-size: 16px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Subtle woven turntable-felt texture using pure repeating gradients (zero decorative glow) */
+  body {
+    background-image: radial-gradient(
+      rgba(234, 232, 225, 0.035) 1px,
+      transparent 0
+    );
+    background-size: 14px 14px;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  button,
+  input,
+  select,
+  a {
+    outline: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--obi-cobalt);
+    outline-offset: 2px;
+  }
+
+  html:has(dialog:modal) {
+    overflow: hidden;
+  }
+
+  /* Inset rings stay visible inside the horizontally scrolling tab strip. */
+  nav button:focus-visible {
+    outline-color: var(--sleeve-paper);
+    outline-offset: -4px;
+  }
+
+  nav [aria-selected="true"]:focus-visible {
+    outline-color: var(--obi-cobalt);
+  }
+}
+
+/* Masked locked cue-strip hatching */
+.cue-locked-hatch {
+  background-color: var(--sleeve-inset);
+  background-image: repeating-linear-gradient(
+    -55deg,
+    rgba(23, 28, 25, 0.06),
+    rgba(23, 28, 25, 0.06) 4px,
+    transparent 4px,
+    transparent 10px
+  );
+}
+
+/* Crate tabs scroll sideways without a visible scrollbar */
+.tab-scroller {
+  scrollbar-width: none;
+}
+
+/* Subtle sleeve edge lift on felt mat */
+.record-sleeve {
+  background-color: var(--sleeve-paper);
+  border: 1px solid rgba(23, 28, 25, 0.14);
+  box-shadow: 0 18px 42px -20px rgba(0, 0, 0, 0.55);
+}
+
+/* Indeterminate progress animation for URL imports without Content-Length */
+@keyframes cue-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.cue-progress-indeterminate {
+  width: 38%;
+  animation: cue-indeterminate 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
