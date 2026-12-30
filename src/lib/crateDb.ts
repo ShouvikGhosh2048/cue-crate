@@ -6,10 +6,23 @@ import {
 } from '../types/crate';
 
 const DB_NAME = 'cue-crate-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const CRATES_STORE = 'crates';
 const BLOBS_STORE = 'blobs';
+const STAGING_STORE = 'staging';
 const SYNC_CHANNEL = 'cue-crate-sync';
+const STAGING_LEASE_TTL_MS = 2 * 60 * 1000;
+
+interface StagingLease {
+  crateRevisionKey: string;
+  crateId: string;
+  revisionId: string;
+  expiresAt: number;
+}
+
+function createAbortError(): DOMException {
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
 
 export interface BlobRecord {
   key: string;
@@ -80,6 +93,9 @@ function openDb(): Promise<IDBDatabase> {
         const blobStore = db.createObjectStore(BLOBS_STORE, { keyPath: 'key' });
         blobStore.createIndex('byCrate', 'crateId', { unique: false });
         blobStore.createIndex('byRevision', 'crateRevisionKey', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STAGING_STORE)) {
+        db.createObjectStore(STAGING_STORE, { keyPath: 'crateRevisionKey' });
       }
     };
 
@@ -181,6 +197,39 @@ export async function findDuplicateCrate(
   return null;
 }
 
+const STAGE_BATCH_MAX_FILES = 40;
+const STAGE_BATCH_MAX_BYTES = 32 * 1024 * 1024; // 32 MiB per staging transaction
+
+function deleteRevisionAndLease(db: IDBDatabase, crateRevisionKey: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([BLOBS_STORE, STAGING_STORE], 'readwrite');
+    const blobs = tx.objectStore(BLOBS_STORE);
+    const staging = tx.objectStore(STAGING_STORE);
+    staging.delete(crateRevisionKey);
+    const keys = blobs.index('byRevision').openKeyCursor(crateRevisionKey);
+    keys.onsuccess = () => {
+      const cursor = keys.result;
+      if (cursor) {
+        blobs.delete(cursor.primaryKey);
+        cursor.continue();
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Could not clean up staged blobs.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Blob cleanup transaction aborted.'));
+  });
+}
+
+function putStagingLease(db: IDBDatabase, lease: StagingLease): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STAGING_STORE, 'readwrite');
+    tx.objectStore(STAGING_STORE).put(lease);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Could not register staging lease.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Staging lease transaction aborted.'));
+  });
+}
+
 export async function saveCrateAtomic(
   parsed: ParsedZipCrate,
   options: {
@@ -188,92 +237,268 @@ export async function saveCrateAtomic(
     replaceCrateId?: string;
     sourceUrl?: string;
     isBuiltIn?: boolean;
+    signal?: AbortSignal;
+    onProgress?: (written: number, total: number) => void;
     /** Test hook to simulate storage write failure during staging */
     simulateStageErrorAt?: number;
+    /** Test hook to override staging lease TTL in milliseconds */
+    leaseTtlMs?: number;
   } = {},
 ): Promise<StoredCrate> {
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
+
   const crateId = options.replaceCrateId ?? options.fixedId ?? generateId('crate');
   const revisionId = generateId('rev');
   const crateRevisionKey = `${crateId}::${revisionId}`;
-  // Finish async reads before opening the transaction so it cannot auto-commit.
-  const records: BlobRecord[] = [];
-  for (const [path, blob] of parsed.files) {
-    records.push({
-      key: makeBlobKey(crateId, revisionId, path),
-      crateId,
-      revisionId,
-      crateRevisionKey,
-      path,
-      data: await readBlobToArrayBuffer(blob),
-      mimeType: blob.type || 'application/octet-stream',
-    });
-  }
+  const fileEntries = Array.from(parsed.files.entries());
+  const totalFiles = fileEntries.length;
+  const leaseTtlMs = options.leaseTtlMs ?? STAGING_LEASE_TTL_MS;
+
+  const makeLease = (): StagingLease => ({
+    crateRevisionKey,
+    crateId,
+    revisionId,
+    expiresAt: Date.now() + leaseTtlMs,
+  });
 
   const db = await openDb();
   let action: CrateSyncMessage['action'] = 'saved';
+  let hasLeaseOrStaged = false;
+
   try {
+    // Register a persistent staging lease before writing any blobs so concurrent
+    // tabs running cleanupOrphanRevisions() will not delete our in-flight revision.
+    await putStagingLease(db, makeLease());
+    hasLeaseOrStaged = true;
+
+    // Phase 1: Stage blobs in bounded transactions so large crates never hold
+    // hundreds of megabytes of pending writes in a single IDB transaction.
+    let offset = 0;
+    while (offset < totalFiles) {
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+
+      const batch: BlobRecord[] = [];
+      let batchBytes = 0;
+      const batchStartIndex = offset;
+
+      while (offset < totalFiles) {
+        const [path, blob] = fileEntries[offset]!;
+        // Check size budget before reading the next blob so oversized files get isolated.
+        if (
+          batch.length >= STAGE_BATCH_MAX_FILES ||
+          (batch.length > 0 && batchBytes + blob.size > STAGE_BATCH_MAX_BYTES)
+        ) {
+          break;
+        }
+        const data = await readBlobToArrayBuffer(blob);
+        if (options.signal?.aborted) {
+          throw createAbortError();
+        }
+        batch.push({
+          key: makeBlobKey(crateId, revisionId, path),
+          crateId,
+          revisionId,
+          crateRevisionKey,
+          path,
+          data,
+          mimeType: blob.type || 'application/octet-stream',
+        });
+        batchBytes += Math.max(blob.size, data.byteLength);
+        offset += 1;
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        if (options.signal?.aborted) {
+          reject(createAbortError());
+          return;
+        }
+        const tx = db.transaction([BLOBS_STORE, STAGING_STORE], 'readwrite');
+        const blobs = tx.objectStore(BLOBS_STORE);
+        const staging = tx.objectStore(STAGING_STORE);
+        let settled = false;
+        const cleanupAbort = () => {
+          options.signal?.removeEventListener('abort', onAbort);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanupAbort();
+          reject(createAbortError());
+          try {
+            tx.abort();
+          } catch {
+            // Transaction may already be finishing.
+          }
+        };
+        options.signal?.addEventListener('abort', onAbort, { once: true });
+
+        tx.onabort = () => {
+          if (settled) return;
+          settled = true;
+          cleanupAbort();
+          reject(tx.error ?? new Error('Storage transaction aborted.'));
+        };
+        tx.oncomplete = () => {
+          if (settled) return;
+          settled = true;
+          cleanupAbort();
+          resolve();
+        };
+
+        // Refresh lease TTL on every batch so long imports stay protected.
+        staging.put(makeLease());
+
+        let i = 0;
+        const writeNext = () => {
+          if (settled || i === batch.length) return;
+          const globalIndex = batchStartIndex + i;
+          if (globalIndex === options.simulateStageErrorAt) {
+            settled = true;
+            cleanupAbort();
+            reject(new DOMException('Simulated quota exceeded', 'QuotaExceededError'));
+            tx.abort();
+            return;
+          }
+          blobs.put(batch[i++]!).onsuccess = writeNext;
+        };
+        writeNext();
+      });
+
+      // Drop batch references immediately so GC can reclaim ArrayBuffers between batches.
+      batch.length = 0;
+      options.onProgress?.(offset, totalFiles);
+    }
+
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
+
+    // Phase 2: Atomically verify staged blob count, switch crate metadata, clear lease, and prune old blobs.
     const saved = await new Promise<StoredCrate>((resolve, reject) => {
-      // Serialize with other imports, stats updates, deletions and the orphan sweep.
-      const tx = db.transaction([CRATES_STORE, BLOBS_STORE], 'readwrite');
+      if (options.signal?.aborted) {
+        reject(createAbortError());
+        return;
+      }
+      const tx = db.transaction([CRATES_STORE, BLOBS_STORE, STAGING_STORE], 'readwrite');
       const crates = tx.objectStore(CRATES_STORE);
       const blobs = tx.objectStore(BLOBS_STORE);
+      const staging = tx.objectStore(STAGING_STORE);
       const read = crates.get(crateId);
-      tx.onabort = () => reject(tx.error ?? new Error('Storage transaction aborted.'));
+      let settled = false;
+      const cleanupAbort = () => {
+        options.signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        reject(createAbortError());
+        try {
+          tx.abort();
+        } catch {
+          // Transaction may already be committing.
+        }
+      };
+      options.signal?.addEventListener('abort', onAbort, { once: true });
+
+      tx.onabort = () => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        reject(tx.error ?? new Error('Storage transaction aborted.'));
+      };
       read.onsuccess = () => {
+        if (settled) return;
         const existing = read.result as StoredCrate | undefined;
         if (existing && options.fixedId && options.isBuiltIn) {
-          // Another tab initialized the demo while we were downloading it.
-          tx.oncomplete = () => resolve(existing);
-          return;
-        }
-        if (options.replaceCrateId && !existing) {
-          reject(new Error('The crate was deleted in another tab. Import it again.'));
-          tx.abort();
-          return;
-        }
-        const stored: StoredCrate = {
-          id: crateId,
-          activeRevisionId: revisionId,
-          isBuiltIn: options.isBuiltIn ?? existing?.isBuiltIn,
-          sourceUrl: options.sourceUrl,
-          importedAt: Date.now(),
-          sizeBytes: parsed.totalBytes,
-          manifest: parsed.manifest,
-          stats: existing?.stats ?? createEmptyStats(),
-        };
-        if (existing) {
-          action = 'replaced';
-          const oldKey = `${crateId}::${existing.activeRevisionId}`;
-          const keys = blobs.index('byRevision').openKeyCursor(oldKey);
-          keys.onsuccess = () => {
-            const cursor = keys.result;
+          // Another tab initialized the demo while we were staging; discard our staged revision.
+          staging.delete(crateRevisionKey);
+          const stagedKeys = blobs.index('byRevision').openKeyCursor(crateRevisionKey);
+          stagedKeys.onsuccess = () => {
+            const cursor = stagedKeys.result;
             if (cursor) {
               blobs.delete(cursor.primaryKey);
               cursor.continue();
             }
           };
+          tx.oncomplete = () => {
+            if (settled) return;
+            settled = true;
+            cleanupAbort();
+            resolve(existing);
+          };
+          return;
         }
-        tx.oncomplete = () => resolve(stored);
-        // Queue one buffer at a time to bound the outstanding structured clones.
-        let index = 0;
-        const writeNext = () => {
-          if (index === records.length) {
-            crates.put(stored);
-          } else if (index === options.simulateStageErrorAt) {
-            reject(new DOMException('Simulated quota exceeded', 'QuotaExceededError'));
+        if (options.replaceCrateId && !existing) {
+          settled = true;
+          cleanupAbort();
+          reject(new Error('The crate was deleted in another tab. Import it again.'));
+          tx.abort();
+          return;
+        }
+
+        const countReq = blobs.index('byRevision').count(crateRevisionKey);
+        countReq.onsuccess = () => {
+          if (settled) return;
+          if (countReq.result !== totalFiles) {
+            settled = true;
+            cleanupAbort();
+            reject(
+              new Error(
+                'Staged crate files were interrupted before saving finished. Please import the crate again.',
+              ),
+            );
             tx.abort();
-          } else {
-            blobs.put(records[index++]).onsuccess = writeNext;
+            return;
           }
+
+          const stored: StoredCrate = {
+            id: crateId,
+            activeRevisionId: revisionId,
+            isBuiltIn: options.isBuiltIn ?? existing?.isBuiltIn,
+            sourceUrl: options.sourceUrl,
+            importedAt: Date.now(),
+            sizeBytes: parsed.totalBytes,
+            manifest: parsed.manifest,
+            stats: existing?.stats ?? createEmptyStats(),
+          };
+          if (existing) {
+            action = 'replaced';
+            const oldKey = `${crateId}::${existing.activeRevisionId}`;
+            const keys = blobs.index('byRevision').openKeyCursor(oldKey);
+            keys.onsuccess = () => {
+              const cursor = keys.result;
+              if (cursor) {
+                blobs.delete(cursor.primaryKey);
+                cursor.continue();
+              }
+            };
+          }
+          staging.delete(crateRevisionKey);
+          tx.oncomplete = () => {
+            if (settled) return;
+            settled = true;
+            cleanupAbort();
+            resolve(stored);
+          };
+          crates.put(stored);
         };
-        writeNext();
       };
     });
+
+    hasLeaseOrStaged = false;
     if (saved.activeRevisionId === revisionId) {
       broadcastSync({ type: 'crates-changed', crateId, action });
     }
     return saved;
   } catch (err) {
+    if (hasLeaseOrStaged) {
+      await deleteRevisionAndLease(db, crateRevisionKey).catch(() => {});
+    }
     if (isQuotaError(err)) {
       throw new StorageQuotaError(
         'Browser storage is full. Delete an existing crate or use a smaller .zip archive and try again.',
@@ -398,24 +623,40 @@ export async function cleanupOrphanRevisions(): Promise<number> {
   const db = await openDb();
   try {
     return await new Promise<number>((resolve, reject) => {
-      const tx = db.transaction([CRATES_STORE, BLOBS_STORE], 'readwrite');
+      const tx = db.transaction([CRATES_STORE, BLOBS_STORE, STAGING_STORE], 'readwrite');
       const blobs = tx.objectStore(BLOBS_STORE);
-      const req = tx.objectStore(CRATES_STORE).getAll();
+      const staging = tx.objectStore(STAGING_STORE);
+      const cratesReq = tx.objectStore(CRATES_STORE).getAll();
       let removed = 0;
-      req.onsuccess = () => {
-        const activePairs = new Set((req.result as StoredCrate[]).map(
-          (crate) => `${crate.id}::${crate.activeRevisionId}`,
-        ));
-        // Inspect index keys without loading every saved audio file into memory.
-        const keys = blobs.index('byRevision').openKeyCursor();
-        keys.onsuccess = () => {
-          const cursor = keys.result;
-          if (!cursor) return;
-          if (!activePairs.has(cursor.key as string)) {
-            blobs.delete(cursor.primaryKey);
-            removed += 1;
+
+      cratesReq.onsuccess = () => {
+        const protectedPairs = new Set(
+          (cratesReq.result as StoredCrate[]).map(
+            (crate) => `${crate.id}::${crate.activeRevisionId}`,
+          ),
+        );
+        const leasesReq = staging.getAll();
+        leasesReq.onsuccess = () => {
+          const now = Date.now();
+          for (const lease of leasesReq.result as StagingLease[]) {
+            if (lease.expiresAt > now) {
+              protectedPairs.add(lease.crateRevisionKey);
+            } else {
+              staging.delete(lease.crateRevisionKey);
+            }
           }
-          cursor.continue();
+
+          // Inspect index keys without loading every saved audio file into memory.
+          const keys = blobs.index('byRevision').openKeyCursor();
+          keys.onsuccess = () => {
+            const cursor = keys.result;
+            if (!cursor) return;
+            if (!protectedPairs.has(cursor.key as string)) {
+              blobs.delete(cursor.primaryKey);
+              removed += 1;
+            }
+            cursor.continue();
+          };
         };
       };
       tx.oncomplete = () => resolve(removed);

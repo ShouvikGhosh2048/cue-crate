@@ -1,8 +1,11 @@
 import {
   DEFAULT_ZIP_LIMITS,
+  formatLimitSize,
   getMimeType,
   parseZipBuffer,
+  parseZipStream,
   ZipImportError,
+  type RawParsedZipCrate,
   type ZipSafetyLimits,
 } from './zipParserCore';
 import type { ParsedZipCrate } from '../types/crate';
@@ -13,20 +16,19 @@ export interface UrlDownloadProgress {
   total: number | null;
 }
 
-export async function parseZipCrate(
-  bytes: Uint8Array,
-  fallbackName: string,
-  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
-): Promise<ParsedZipCrate> {
-  // Use Web Worker in browsers; fall back cleanly in jsdom/test environments
-  if (typeof Worker !== 'undefined') {
-    return parseZipInWorker(bytes, fallbackName, limits);
-  }
+function createAbortError(): DOMException {
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
 
-  const raw = parseZipBuffer(bytes, fallbackName, limits);
+function toParsedZipCrate(raw: RawParsedZipCrate): ParsedZipCrate {
   const blobMap = new Map<string, Blob>();
   for (const [path, data] of raw.files.entries()) {
-    blobMap.set(path, new Blob([data.slice().buffer], { type: getMimeType(path) }));
+    raw.files.delete(path);
+    const buf =
+      data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+        ? (data.buffer as ArrayBuffer)
+        : data.slice().buffer;
+    blobMap.set(path, new Blob([buf], { type: getMimeType(path) }));
   }
 
   return {
@@ -37,12 +39,64 @@ export async function parseZipCrate(
   };
 }
 
-function parseZipInWorker(
-  bytes: Uint8Array,
+async function parseFileOnMainThread(
+  file: Blob,
   fallbackName: string,
   limits: ZipSafetyLimits,
+  signal?: AbortSignal,
+): Promise<ParsedZipCrate> {
+  if (signal?.aborted) throw createAbortError();
+  if (typeof file.stream === 'function') {
+    const parsed = await parseZipStream(file.stream(), fallbackName, limits, file.size, signal);
+    if (signal?.aborted) throw createAbortError();
+    return parsed;
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (signal?.aborted) throw createAbortError();
+  return toParsedZipCrate(parseZipBuffer(bytes, fallbackName, limits));
+}
+
+export async function parseZipCrate(
+  bytes: Uint8Array,
+  fallbackName: string,
+  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
+  signal?: AbortSignal,
+): Promise<ParsedZipCrate> {
+  if (signal?.aborted) throw createAbortError();
+  // Use Web Worker in browsers; fall back cleanly in jsdom/test environments
+  if (typeof Worker !== 'undefined') {
+    return parseZipInWorker({ kind: 'bytes', bytes }, fallbackName, limits, signal);
+  }
+
+  return toParsedZipCrate(parseZipBuffer(bytes, fallbackName, limits));
+}
+
+export async function parseZipFile(
+  file: Blob,
+  fallbackName: string,
+  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
+  signal?: AbortSignal,
+): Promise<ParsedZipCrate> {
+  if (signal?.aborted) throw createAbortError();
+  if (typeof Worker !== 'undefined') {
+    return parseZipInWorker({ kind: 'file', file }, fallbackName, limits, signal);
+  }
+
+  return parseFileOnMainThread(file, fallbackName, limits, signal);
+}
+
+function parseZipInWorker(
+  source: { kind: 'bytes'; bytes: Uint8Array } | { kind: 'file'; file: Blob },
+  fallbackName: string,
+  limits: ZipSafetyLimits,
+  signal?: AbortSignal,
 ): Promise<ParsedZipCrate> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError());
+      return;
+    }
+
     let worker: Worker;
     try {
       worker = new Worker(new URL('../workers/zipWorker.ts', import.meta.url), {
@@ -50,61 +104,112 @@ function parseZipInWorker(
       });
     } catch {
       // Fallback if bundler/runtime cannot spawn module worker
-      try {
-        const raw = parseZipBuffer(bytes, fallbackName, limits);
-        const blobMap = new Map<string, Blob>();
-        for (const [path, data] of raw.files.entries()) {
-          blobMap.set(path, new Blob([data.slice().buffer], { type: getMimeType(path) }));
+      if (source.kind === 'file') {
+        void parseFileOnMainThread(source.file, fallbackName, limits, signal).then(
+          resolve,
+          reject,
+        );
+      } else {
+        try {
+          resolve(toParsedZipCrate(parseZipBuffer(source.bytes, fallbackName, limits)));
+        } catch (err) {
+          reject(err);
         }
-        resolve({
-          manifest: raw.manifest,
-          files: blobMap,
-          totalBytes: raw.totalBytes,
-          report: raw.report,
-        });
-      } catch (err) {
-        reject(err);
       }
       return;
     }
 
-    worker.onmessage = (event: MessageEvent<ZipWorkerResponse>) => {
+    let settled = false;
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
       worker.terminate();
-      const data = event.data;
-      if (!data.ok) {
-        reject(new ZipImportError(data.error));
-        return;
-      }
+    };
 
-      const blobMap = new Map<string, Blob>();
-      for (const file of data.files) {
-        blobMap.set(file.path, new Blob([file.buffer], { type: getMimeType(file.path) }));
-      }
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
 
-      resolve({
-        manifest: data.manifest,
-        files: blobMap,
-        totalBytes: data.totalBytes,
-        report: data.report,
-      });
+    const onAbort = () => {
+      fail(createAbortError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    worker.onmessage = (event: MessageEvent<ZipWorkerResponse>) => {
+      if (settled) return;
+      try {
+        const data = event.data;
+        if (!data || !data.ok) {
+          fail(new ZipImportError(data?.error || 'Archive extraction failed.'));
+          return;
+        }
+
+        const blobMap = new Map<string, Blob>();
+        for (let i = 0; i < data.files.length; i++) {
+          const item = data.files[i]!;
+          blobMap.set(item.path, item.blob);
+        }
+        data.files.length = 0;
+
+        settled = true;
+        cleanup();
+        resolve({
+          manifest: data.manifest,
+          files: blobMap,
+          totalBytes: data.totalBytes,
+          report: data.report,
+        });
+      } catch (err) {
+        fail(
+          err instanceof Error
+            ? new ZipImportError(err.message)
+            : new ZipImportError('Archive extraction worker returned an unreadable response.'),
+        );
+      }
+    };
+
+    worker.onmessageerror = () => {
+      fail(
+        new ZipImportError(
+          'Archive extraction worker could not transfer the extracted files. The archive may exceed browser memory limits.',
+        ),
+      );
     };
 
     worker.onerror = (event) => {
-      worker.terminate();
-      reject(
+      fail(
         new ZipImportError(
           event.message || 'Archive extraction worker failed unexpectedly.',
         ),
       );
     };
 
-    const copyBuffer = bytes.slice().buffer;
-    const message: ZipWorkerRequest = {
-      bytes: copyBuffer,
-      fallbackName,
-      limits,
-    };
-    worker.postMessage(message, [copyBuffer]);
+    try {
+      if (source.kind === 'file') {
+        const message: ZipWorkerRequest = {
+          file: source.file,
+          fallbackName,
+          limits,
+        };
+        worker.postMessage(message);
+      } else {
+        const copyBuffer = source.bytes.slice().buffer;
+        const message: ZipWorkerRequest = {
+          bytes: copyBuffer,
+          fallbackName,
+          limits,
+        };
+        worker.postMessage(message, [copyBuffer]);
+      }
+    } catch (err) {
+      fail(
+        err instanceof Error
+          ? new ZipImportError(err.message)
+          : new ZipImportError('Could not start archive extraction worker.'),
+      );
+    }
   });
 }
 
@@ -115,7 +220,7 @@ export async function fetchZipFromUrl(
     onProgress?: (progress: UrlDownloadProgress) => void;
     limits?: ZipSafetyLimits;
   } = {},
-): Promise<{ bytes: Uint8Array; filename: string }> {
+): Promise<{ blob: Blob; filename: string }> {
   const limits = options.limits ?? DEFAULT_ZIP_LIMITS;
   let parsedUrl: URL;
   try {
@@ -156,8 +261,9 @@ export async function fetchZipFromUrl(
 
   if (totalBytes !== null && totalBytes > limits.maxCompressedBytes) {
     void response.body?.cancel().catch(() => {});
-    const mb = Math.round(limits.maxCompressedBytes / (1024 * 1024));
-    throw new ZipImportError(`Remote archive exceeds the ${mb} MB size limit.`);
+    throw new ZipImportError(
+      `Remote archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} size limit.`,
+    );
   }
 
   const pathPart = parsedUrl.pathname.split('/').filter(Boolean).pop() ?? 'remote-crate.zip';
@@ -169,20 +275,59 @@ export async function fetchZipFromUrl(
   }
 
   if (!response.body) {
-    const buf = new Uint8Array(await response.arrayBuffer());
-    if (buf.byteLength > limits.maxCompressedBytes) {
-      const mb = Math.round(limits.maxCompressedBytes / (1024 * 1024));
-      throw new ZipImportError(`Remote archive exceeds the ${mb} MB size limit.`);
+    const blob = await response.blob();
+    if (blob.size > limits.maxCompressedBytes) {
+      throw new ZipImportError(
+        `Remote archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} size limit.`,
+      );
     }
-    options.onProgress?.({ loaded: buf.byteLength, total: buf.byteLength });
-    return { bytes: buf, filename };
+    options.onProgress?.({ loaded: blob.size, total: blob.size });
+    return { blob, filename };
+  }
+
+  options.onProgress?.({ loaded: 0, total: totalBytes });
+
+  // Stream directly through a size-limiting TransformStream into Response.blob()
+  // so downloaded chunks are never accumulated simultaneously in V8 heap memory.
+  if (typeof TransformStream !== 'undefined' && typeof Response !== 'undefined') {
+    let loaded = 0;
+    let limitError: ZipImportError | null = null;
+    const limiter = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        loaded += chunk.byteLength;
+        if (loaded > limits.maxCompressedBytes) {
+          limitError = new ZipImportError(
+            `Remote archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} size limit.`,
+          );
+          controller.error(limitError);
+          return;
+        }
+        options.onProgress?.({ loaded, total: totalBytes });
+        controller.enqueue(chunk);
+      },
+    });
+
+    try {
+      const piped = response.body.pipeThrough(limiter);
+      const blob = await new Response(piped, {
+        headers: { 'content-type': 'application/zip' },
+      }).blob();
+      return { blob, filename };
+    } catch (err) {
+      if (limitError) throw limitError;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      if (err instanceof ZipImportError) throw err;
+      throw new ZipImportError(
+        'The download was interrupted before the archive finished transferring.',
+      );
+    }
   }
 
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let loaded = 0;
-
-  options.onProgress?.({ loaded: 0, total: totalBytes });
 
   try {
     while (true) {
@@ -191,15 +336,17 @@ export async function fetchZipFromUrl(
       if (value) {
         loaded += value.byteLength;
         if (loaded > limits.maxCompressedBytes) {
-          await reader.cancel();
-          const mb = Math.round(limits.maxCompressedBytes / (1024 * 1024));
-          throw new ZipImportError(`Remote archive exceeds the ${mb} MB size limit.`);
+          void reader.cancel().catch(() => {});
+          throw new ZipImportError(
+            `Remote archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} size limit.`,
+          );
         }
         chunks.push(value);
         options.onProgress?.({ loaded, total: totalBytes });
       }
     }
   } catch (err) {
+    void reader.cancel().catch(() => {});
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
@@ -207,14 +354,15 @@ export async function fetchZipFromUrl(
     throw new ZipImportError(
       'The download was interrupted before the archive finished transferring.',
     );
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if lock was already released.
+    }
   }
 
-  const merged = new Uint8Array(loaded);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  return { bytes: merged, filename };
+  const blob = new Blob(chunks as BlobPart[], { type: 'application/zip' });
+  chunks.length = 0;
+  return { blob, filename };
 }

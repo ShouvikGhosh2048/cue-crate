@@ -16,7 +16,7 @@ import type {
 } from '../types/crate';
 import {
   fetchZipFromUrl,
-  parseZipCrate,
+  parseZipFile,
   type UrlDownloadProgress,
 } from '../lib/zipLoader';
 import {
@@ -25,7 +25,7 @@ import {
   saveCrateAtomic,
 } from '../lib/crateDb';
 import { getDemoCrateUrl } from '../lib/demoCrate';
-import { DEFAULT_ZIP_LIMITS } from '../lib/zipParserCore';
+import { DEFAULT_ZIP_LIMITS, formatLimitSize } from '../lib/zipParserCore';
 
 interface LoadCrateModalProps {
   initialUrl?: string | null;
@@ -44,7 +44,8 @@ interface PendingDuplicate {
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 const SAMPLE_MANIFEST_SNIPPET = `{
@@ -116,12 +117,29 @@ export function LoadCrateModal({
 
   const commitParsedCrate = async (
     parsed: ParsedZipCrate,
-    options: { replaceCrateId?: string; sourceUrl?: string },
+    options: { replaceCrateId?: string; sourceUrl?: string; signal?: AbortSignal },
   ) => {
+    const controller = options.signal ? null : new AbortController();
+    const signal = options.signal ?? controller!.signal;
+    if (controller) {
+      abortRef.current = controller;
+    }
+
     setBusyLabel('Saving crate to browser storage...');
     setErrorMessage(null);
     try {
-      const saved = await saveCrateAtomic(parsed, options);
+      const saved = await saveCrateAtomic(parsed, {
+        replaceCrateId: options.replaceCrateId,
+        sourceUrl: options.sourceUrl,
+        signal,
+        onProgress: (written, total) => {
+          if (total > 40) {
+            setBusyLabel(
+              `Saving crate to browser storage (${written.toLocaleString()} / ${total.toLocaleString()} files)...`,
+            );
+          }
+        },
+      });
       setPendingDuplicate(null);
       await onImported(saved, parsed.report);
       setLastReport({ crateName: saved.manifest.name, report: parsed.report });
@@ -132,42 +150,42 @@ export function LoadCrateModal({
         onClose();
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setErrorMessage('Import cancelled.');
+        return;
+      }
       setErrorMessage(
         err instanceof Error ? err.message : 'Could not save crate.',
       );
     } finally {
+      if (controller && abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setBusyLabel(null);
     }
   };
 
-  const processZipBytes = async (
-    bytes: Uint8Array,
-    filename: string,
+  const finishParsedCrate = async (
+    parsed: ParsedZipCrate,
     sourceUrl?: string,
+    signal?: AbortSignal,
   ) => {
-    setErrorMessage(null);
-    setLastReport(null);
-    setPendingDuplicate(null);
-    setBusyLabel('Extracting archive and validating manifest...');
-
-    try {
-      const parsed = await parseZipCrate(bytes, filename);
-      const duplicate = await findDuplicateCrate(
-        parsed.manifest.name,
-        sourceUrl,
-      );
-      if (duplicate) {
-        setBusyLabel(null);
-        setPendingDuplicate({ parsed, existing: duplicate, sourceUrl });
-        return;
-      }
-      await commitParsedCrate(parsed, { sourceUrl });
-    } catch (err) {
-      setBusyLabel(null);
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Could not read zip crate.',
-      );
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
     }
+    const duplicate = await findDuplicateCrate(
+      parsed.manifest.name,
+      sourceUrl,
+    );
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+    if (duplicate) {
+      setBusyLabel(null);
+      setPendingDuplicate({ parsed, existing: duplicate, sourceUrl });
+      return;
+    }
+    await commitParsedCrate(parsed, { sourceUrl, signal });
   };
 
   const handleFileSelected = async (file: File | undefined) => {
@@ -177,16 +195,38 @@ export function LoadCrateModal({
     setPendingDuplicate(null);
     setErrorMessage(null);
     if (file.size > DEFAULT_ZIP_LIMITS.maxCompressedBytes) {
-      setErrorMessage('Archive exceeds the 250 MiB compressed size limit.');
+      setErrorMessage(
+        `Archive exceeds the ${formatLimitSize(DEFAULT_ZIP_LIMITS.maxCompressedBytes)} compressed size limit.`,
+      );
       return;
     }
-    setBusyLabel('Reading archive...');
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setBusyLabel('Extracting archive and validating manifest...');
     try {
-      const buf = new Uint8Array(await file.arrayBuffer());
-      await processZipBytes(buf, file.name);
-    } catch {
+      const parsed = await parseZipFile(
+        file,
+        file.name,
+        DEFAULT_ZIP_LIMITS,
+        controller.signal,
+      );
+      await finishParsedCrate(parsed, undefined, controller.signal);
+    } catch (err) {
       setBusyLabel(null);
-      setErrorMessage('Could not read the selected archive. Choose the file again.');
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setErrorMessage('Import cancelled.');
+        return;
+      }
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Could not read the selected archive. Choose the file again.',
+      );
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
     }
   };
 
@@ -204,28 +244,37 @@ export function LoadCrateModal({
     abortRef.current = controller;
 
     try {
-      const { bytes, filename } = await fetchZipFromUrl(urlInput, {
+      const { blob, filename } = await fetchZipFromUrl(urlInput, {
         signal: controller.signal,
         onProgress: (p) => setDownloadProgress(p),
       });
       setDownloadProgress(null);
-      await processZipBytes(bytes, filename, urlInput.trim());
+      setBusyLabel('Extracting archive and validating manifest...');
+      const parsed = await parseZipFile(
+        blob,
+        filename,
+        DEFAULT_ZIP_LIMITS,
+        controller.signal,
+      );
+      await finishParsedCrate(parsed, urlInput.trim(), controller.signal);
     } catch (err) {
       setDownloadProgress(null);
       setBusyLabel(null);
       if (err instanceof DOMException && err.name === 'AbortError') {
-        setErrorMessage('Download cancelled.');
+        setErrorMessage('Import cancelled.');
         return;
       }
       setErrorMessage(
         err instanceof Error ? err.message : 'Download failed.',
       );
     } finally {
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
     }
   };
 
-  const handleCancelDownload = () => {
+  const handleCancelImport = () => {
     abortRef.current?.abort();
   };
 
@@ -329,7 +378,8 @@ export function LoadCrateModal({
               <span>Drop a .zip archive containing audio tracks and crate.json</span>
             </div>
             <p className="text-xs text-[var(--vinyl-ink-muted)]">
-              Supports MP3, WAV, OGG, M4A, AAC, FLAC, Opus, and WebM up to 250 MiB compressed.
+              Supports MP3, WAV, OGG, M4A, AAC, FLAC, Opus, and WebM up to{' '}
+              {formatLimitSize(DEFAULT_ZIP_LIMITS.maxCompressedBytes)} compressed.
             </p>
             <div className="flex flex-wrap items-center gap-3">
               <input
@@ -416,13 +466,13 @@ export function LoadCrateModal({
                   <div className="cue-progress-indeterminate h-full rounded-full bg-[var(--obi-cobalt)]" />
                 )}
               </div>
-              {downloadProgress && (
+              {abortRef.current && (
                 <button
                   type="button"
-                  onClick={handleCancelDownload}
+                  onClick={handleCancelImport}
                   className="text-xs font-semibold text-[var(--stylus-red)] hover:underline"
                 >
-                  Cancel download
+                  {downloadProgress ? 'Cancel download' : 'Cancel import'}
                 </button>
               )}
             </div>

@@ -56,6 +56,6 @@ Zip your audio files together with a `crate.json` manifest (at the zip root or i
 - **Optional per track:** `id`, `album`, `year`, `tags`, `aliases`, `cueStart` (seconds), `cover`
 - **Optional crate fields:** `name`, `description`, `author`, `cover`, `defaultCueMode` (`"intro" | "custom" | "random"`), `stepDurations` (exactly 6 strictly increasing positive numbers in seconds)
 - **Supported audio formats:** `.mp3`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.flac`, `.webm`, `.opus`. Playback depends on the browser's audio decoders.
-- **Import limits:** 250 MiB compressed, 500 MiB extracted, 60 MiB per file, 2 MiB for the manifest, 500 archive entries (including folders), and 500 tracks.
+- **Import limits:** 1.5 GiB compressed, 2 GiB extracted, 60 MiB per file, 8 MiB for the manifest, 5,000 archive entries (including folders), and 5,000 tracks.
 
 You can also click **Load crate → Download sample .zip** inside the app to inspect a working reference pack.

@@ -4,6 +4,7 @@ import {
   type CrateManifest,
   type CueMode,
   type ImportReport,
+  type ParsedZipCrate,
   type SkippedTrackNotice,
   type StepDurations,
   type TrackItem,
@@ -14,14 +15,27 @@ export interface ZipSafetyLimits {
   maxExtractedBytes: number;
   maxEntries: number;
   maxSingleFileBytes: number;
+  maxManifestBytes?: number;
 }
 
+export const DEFAULT_MAX_MANIFEST_BYTES = 8 * 1024 * 1024; // 8 MiB
+
 export const DEFAULT_ZIP_LIMITS: ZipSafetyLimits = {
-  maxCompressedBytes: 250 * 1024 * 1024, // 250 MB
-  maxExtractedBytes: 500 * 1024 * 1024, // 500 MB
-  maxEntries: 500,
-  maxSingleFileBytes: 60 * 1024 * 1024, // 60 MB
+  maxCompressedBytes: 1536 * 1024 * 1024, // 1.5 GiB
+  maxExtractedBytes: 2048 * 1024 * 1024, // 2 GiB
+  maxEntries: 5000,
+  maxSingleFileBytes: 60 * 1024 * 1024, // 60 MiB
+  maxManifestBytes: DEFAULT_MAX_MANIFEST_BYTES,
 };
+
+export function formatLimitSize(bytes: number): string {
+  const gib = 1024 * 1024 * 1024;
+  if (bytes >= gib) {
+    const val = bytes / gib;
+    return `${Number.isInteger(val) ? val : val.toFixed(1)} GiB`;
+  }
+  return `${Math.round(bytes / (1024 * 1024))} MiB`;
+}
 
 const AUDIO_EXTENSIONS = new Set([
   '.mp3',
@@ -196,7 +210,7 @@ function resolveRelativePath(baseDir: string, rawRef: string): string {
   return resolved.join('/');
 }
 
-function findManifestPath(entries: Map<string, Uint8Array>): string {
+function findManifestPath<T>(entries: Map<string, T>): string {
   type Candidate = { path: string; depth: number; precedence: number };
   const candidates: Candidate[] = [];
 
@@ -274,21 +288,16 @@ function slugifyId(input: string): string {
   return base || 'track';
 }
 
-export function extractZipEntriesStreaming(
-  zipBytes: Uint8Array,
-  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
-): Map<string, Uint8Array> {
-  if (zipBytes.byteLength === 0) {
-    throw new ZipImportError('The selected file is empty.');
-  }
-  if (zipBytes.byteLength > limits.maxCompressedBytes) {
-    const mb = Math.round(limits.maxCompressedBytes / (1024 * 1024));
-    throw new ZipImportError(
-      `Archive exceeds the ${mb} MB compressed size limit.`,
-    );
-  }
+interface StreamingUnzipSession<T> {
+  push: (chunk: Uint8Array, final: boolean) => void;
+  finish: () => Map<string, T>;
+}
 
-  const entries = new Map<string, Uint8Array>();
+function createStreamingUnzipSession<T>(
+  limits: ZipSafetyLimits,
+  finalizeEntry: (normalizedPath: string, chunks: Uint8Array[], fileBytes: number) => T,
+): StreamingUnzipSession<T> {
+  const entries = new Map<string, T>();
   let entryCount = 0;
   let totalExtracted = 0;
   let fatalError: Error | null = null;
@@ -313,14 +322,45 @@ export function extractZipEntriesStreaming(
       return;
     }
 
-    if (/[\\/]$/.test(file.name) || isIgnoredSystemEntry(normalized)) {
-      return;
-    }
+    const isIgnored = /[\\/]$/.test(file.name) || isIgnoredSystemEntry(normalized);
 
     if (file.originalSize !== undefined && file.originalSize > limits.maxSingleFileBytes) {
       fatalError = new ZipImportError(
         `File "${normalized}" exceeds the per-file size limit.`,
       );
+      return;
+    }
+
+    if (isIgnored) {
+      // Drain ignored entries so fflate does not buffer their compressed chunks internally.
+      let ignoredBytes = 0;
+      file.ondata = (err, chunk) => {
+        if (fatalError) return;
+        if (err) {
+          fatalError = new ZipImportError(
+            `Could not decompress "${normalized}": ${err.message}`,
+          );
+          return;
+        }
+        ignoredBytes += chunk.byteLength;
+        totalExtracted += chunk.byteLength;
+        if (ignoredBytes > limits.maxSingleFileBytes) {
+          fatalError = new ZipImportError(
+            `File "${normalized}" exceeds the ${formatLimitSize(limits.maxSingleFileBytes)} per-file size limit.`,
+          );
+          return;
+        }
+        if (totalExtracted > limits.maxExtractedBytes) {
+          fatalError = new ZipImportError(
+            `Uncompressed archive size exceeds the ${formatLimitSize(limits.maxExtractedBytes)} safety limit.`,
+          );
+        }
+      };
+      try {
+        file.start();
+      } catch {
+        // Ignore unsupported compression on macOS/system metadata entries.
+      }
       return;
     }
 
@@ -331,7 +371,7 @@ export function extractZipEntriesStreaming(
       return;
     }
 
-    const chunks: Uint8Array[] = [];
+    let chunks: Uint8Array[] = [];
     let fileBytes = 0;
 
     file.ondata = (err, chunk, final) => {
@@ -347,17 +387,15 @@ export function extractZipEntriesStreaming(
       totalExtracted += chunk.byteLength;
 
       if (fileBytes > limits.maxSingleFileBytes) {
-        const mb = Math.round(limits.maxSingleFileBytes / (1024 * 1024));
         fatalError = new ZipImportError(
-          `File "${normalized}" exceeds the ${mb} MB per-file size limit.`,
+          `File "${normalized}" exceeds the ${formatLimitSize(limits.maxSingleFileBytes)} per-file size limit.`,
         );
         return;
       }
 
       if (totalExtracted > limits.maxExtractedBytes) {
-        const mb = Math.round(limits.maxExtractedBytes / (1024 * 1024));
         fatalError = new ZipImportError(
-          `Uncompressed archive size exceeds the ${mb} MB safety limit.`,
+          `Uncompressed archive size exceeds the ${formatLimitSize(limits.maxExtractedBytes)} safety limit.`,
         );
         return;
       }
@@ -367,13 +405,8 @@ export function extractZipEntriesStreaming(
       }
 
       if (final) {
-        const merged = new Uint8Array(fileBytes);
-        let offset = 0;
-        for (const piece of chunks) {
-          merged.set(piece, offset);
-          offset += piece.byteLength;
-        }
-        entries.set(normalized, merged);
+        entries.set(normalized, finalizeEntry(normalized, chunks, fileBytes));
+        chunks = [];
       }
     };
 
@@ -391,43 +424,202 @@ export function extractZipEntriesStreaming(
   unzipper.register(UnzipPassThrough);
   unzipper.register(UnzipInflate);
 
-  try {
-    // DEFLATE can expand a single push over 1,000x before ondata sees it.
-    const SLICE_SIZE = 8 * 1024;
-    for (let offset = 0; offset < zipBytes.byteLength; offset += SLICE_SIZE) {
+  // DEFLATE can expand a single push over 1,000x before ondata sees it.
+  const SLICE_SIZE = 8 * 1024;
+
+  const push = (chunk: Uint8Array, final: boolean) => {
+    try {
+      if (chunk.byteLength === 0) {
+        if (fatalError) throw fatalError;
+        if (final) {
+          unzipper.push(chunk, true);
+          if (fatalError) throw fatalError;
+        }
+        return;
+      }
+      for (let offset = 0; offset < chunk.byteLength; offset += SLICE_SIZE) {
+        if (fatalError) throw fatalError;
+        const end = Math.min(offset + SLICE_SIZE, chunk.byteLength);
+        const isFinalSlice = final && end === chunk.byteLength;
+        unzipper.push(chunk.subarray(offset, end), isFinalSlice);
+        if (fatalError) throw fatalError;
+      }
+    } catch (err) {
       if (fatalError) throw fatalError;
-      const end = Math.min(offset + SLICE_SIZE, zipBytes.byteLength);
-      const isFinal = end === zipBytes.byteLength;
-      unzipper.push(zipBytes.subarray(offset, end), isFinal);
+      if (err instanceof ZipImportError) throw err;
+      throw new ZipImportError(
+        `Could not read zip archive. Verify it is a valid .zip file (${
+          err instanceof Error ? err.message : String(err)
+        }).`,
+      );
     }
-  } catch (err) {
-    if (fatalError) throw fatalError;
-    if (err instanceof ZipImportError) throw err;
+  };
+
+  const finish = (): Map<string, T> => {
+    if (fatalError) {
+      throw fatalError;
+    }
+    if (entries.size === 0) {
+      throw new ZipImportError('Archive contains no readable files.');
+    }
+    return entries;
+  };
+
+  return { push, finish };
+}
+
+function mergeChunksToUint8Array(
+  _normalizedPath: string,
+  chunks: Uint8Array[],
+  fileBytes: number,
+): Uint8Array {
+  if (chunks.length === 1 && chunks[0]!.byteLength === fileBytes) {
+    return chunks[0]!;
+  }
+  const merged = new Uint8Array(fileBytes);
+  let offset = 0;
+  for (const piece of chunks) {
+    merged.set(piece, offset);
+    offset += piece.byteLength;
+  }
+  return merged;
+}
+
+function chunksToBlob(
+  normalizedPath: string,
+  chunks: Uint8Array[],
+  _fileBytes: number,
+): Blob {
+  // Wrap each completed file directly in a Blob so the browser can spill large
+  // archives out of V8 heap memory instead of retaining every Uint8Array in RAM.
+  return new Blob(chunks as BlobPart[], { type: getMimeType(normalizedPath) });
+}
+
+export function extractZipEntriesStreaming(
+  zipBytes: Uint8Array,
+  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
+): Map<string, Uint8Array> {
+  if (zipBytes.byteLength === 0) {
+    throw new ZipImportError('The selected file is empty.');
+  }
+  if (zipBytes.byteLength > limits.maxCompressedBytes) {
     throw new ZipImportError(
-      `Could not read zip archive. Verify it is a valid .zip file (${
-        err instanceof Error ? err.message : String(err)
-      }).`,
+      `Archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} compressed size limit.`,
     );
   }
 
-  if (fatalError) {
-    throw fatalError;
-  }
-
-  if (entries.size === 0) {
-    throw new ZipImportError('Archive contains no readable files.');
-  }
-
-  return entries;
+  const session = createStreamingUnzipSession(limits, mergeChunksToUint8Array);
+  session.push(zipBytes, true);
+  return session.finish();
 }
 
-export function parseZipBuffer(
-  zipBytes: Uint8Array,
-  fallbackName = 'Untitled crate',
+export async function extractZipBlobsFromStream(
+  stream: ReadableStream<Uint8Array>,
   limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
-): RawParsedZipCrate {
-  const entries = extractZipEntriesStreaming(zipBytes, limits);
-  const manifestPath = findManifestPath(entries);
+  knownSizeBytes?: number,
+  signal?: AbortSignal,
+): Promise<Map<string, Blob>> {
+  const createAbortError = () => new DOMException('The operation was aborted.', 'AbortError');
+
+  if (signal?.aborted) {
+    void stream.cancel().catch(() => {});
+    throw createAbortError();
+  }
+  if (knownSizeBytes !== undefined) {
+    if (knownSizeBytes === 0) {
+      throw new ZipImportError('The selected file is empty.');
+    }
+    if (knownSizeBytes > limits.maxCompressedBytes) {
+      throw new ZipImportError(
+        `Archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} compressed size limit.`,
+      );
+    }
+  }
+
+  const session = createStreamingUnzipSession(limits, chunksToBlob);
+  const reader = stream.getReader();
+  let totalCompressed = 0;
+  let cancelled = false;
+
+  const cancelReaderOnce = () => {
+    if (cancelled) return;
+    cancelled = true;
+    // Fire-and-forget so a stalled stream cancel() cannot hang error/abort propagation.
+    void reader.cancel().catch(() => {});
+  };
+
+  let abortReject: ((err: DOMException) => void) | null = null;
+  const onAbort = () => {
+    abortReject?.(createAbortError());
+    cancelReaderOnce();
+  };
+  const abortPromise = signal
+    ? new Promise<never>((_resolve, reject) => {
+        abortReject = reject;
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      })
+    : null;
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      const { done, value } = abortPromise
+        ? await Promise.race([reader.read(), abortPromise])
+        : await reader.read();
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      if (done) {
+        if (totalCompressed === 0) {
+          throw new ZipImportError('The selected file is empty.');
+        }
+        session.push(new Uint8Array(0), true);
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalCompressed += value.byteLength;
+      if (totalCompressed > limits.maxCompressedBytes) {
+        cancelReaderOnce();
+        throw new ZipImportError(
+          `Archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} compressed size limit.`,
+        );
+      }
+      session.push(value, false);
+    }
+  } catch (err) {
+    cancelReaderOnce();
+    throw err;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if stream implementation already released or errored the lock.
+    }
+  }
+
+  return session.finish();
+}
+
+function buildCrateFromEntries<T>(
+  entries: Map<string, T>,
+  manifestPath: string,
+  manifestBytes: Uint8Array,
+  fallbackName: string,
+  limits: ZipSafetyLimits,
+  getByteLength: (value: T) => number,
+): {
+  manifest: CrateManifest;
+  files: Map<string, T>;
+  totalBytes: number;
+  report: ImportReport;
+} {
   const manifestDir = manifestPath.includes('/')
     ? manifestPath.slice(0, manifestPath.lastIndexOf('/'))
     : '';
@@ -446,7 +638,7 @@ export function parseZipBuffer(
 
   const lookupEntry = (
     rawRef: string,
-  ): { resolvedKey: string; bytes: Uint8Array } | { error: string } => {
+  ): { resolvedKey: string; value: T } | { error: string } => {
     let target: string;
     try {
       target = resolveRelativePath(manifestDir, rawRef);
@@ -457,14 +649,14 @@ export function parseZipBuffer(
     }
 
     const exact = entries.get(target);
-    if (exact) {
-      return { resolvedKey: target, bytes: exact };
+    if (exact !== undefined) {
+      return { resolvedKey: target, value: exact };
     }
 
     const matches = lowerIndex.get(target.toLowerCase()) ?? [];
     if (matches.length === 1) {
       const matchedKey = matches[0]!;
-      return { resolvedKey: matchedKey, bytes: entries.get(matchedKey)! };
+      return { resolvedKey: matchedKey, value: entries.get(matchedKey)! };
     }
     if (matches.length > 1) {
       return {
@@ -477,9 +669,11 @@ export function parseZipBuffer(
     };
   };
 
-  const manifestBytes = entries.get(manifestPath)!;
-  if (manifestBytes.byteLength > 2 * 1024 * 1024) {
-    throw new ZipImportError('The crate manifest exceeds the 2 MiB limit.');
+  const maxManifestBytes = limits.maxManifestBytes ?? DEFAULT_MAX_MANIFEST_BYTES;
+  if (manifestBytes.byteLength > maxManifestBytes) {
+    throw new ZipImportError(
+      `The crate manifest exceeds the ${formatLimitSize(maxManifestBytes)} limit.`,
+    );
   }
   let parsedJson: unknown;
   try {
@@ -541,13 +735,13 @@ export function parseZipBuffer(
     throw new ZipImportError(`Manifest exceeds the maximum of ${limits.maxEntries} tracks.`);
   }
 
-  const retainedFiles = new Map<string, Uint8Array>();
+  const retainedFiles = new Map<string, T>();
   let totalBytes = 0;
 
-  const retainFile = (key: string, bytes: Uint8Array) => {
+  const retainFile = (key: string, value: T) => {
     if (!retainedFiles.has(key)) {
-      retainedFiles.set(key, bytes);
-      totalBytes += bytes.byteLength;
+      retainedFiles.set(key, value);
+      totalBytes += getByteLength(value);
     }
   };
 
@@ -560,7 +754,7 @@ export function parseZipBuffer(
       warnings.push(`Crate cover "${rawCover}" is not a supported image format.`);
     } else {
       resolvedCrateCover = coverLookup.resolvedKey;
-      retainFile(coverLookup.resolvedKey, coverLookup.bytes);
+      retainFile(coverLookup.resolvedKey, coverLookup.value);
     }
   }
 
@@ -609,7 +803,7 @@ export function parseZipBuffer(
       continue;
     }
 
-    if (audioLookup.bytes.byteLength === 0) {
+    if (getByteLength(audioLookup.value) === 0) {
       skippedTracks.push({
         label,
         reason: `Audio file "${rawFile}" is 0 bytes.`,
@@ -656,11 +850,11 @@ export function parseZipBuffer(
         warnings.push(`Cover for "${title}" is not a supported image format.`);
       } else {
         resolvedTrackCover = coverLookup.resolvedKey;
-        retainFile(coverLookup.resolvedKey, coverLookup.bytes);
+        retainFile(coverLookup.resolvedKey, coverLookup.value);
       }
     }
 
-    retainFile(audioLookup.resolvedKey, audioLookup.bytes);
+    retainFile(audioLookup.resolvedKey, audioLookup.value);
 
     validTracks.push({
       id: uniqueId,
@@ -675,6 +869,9 @@ export function parseZipBuffer(
       cover: resolvedTrackCover,
     });
   }
+
+  // Drop references to unreferenced entries so they can be GC'd promptly.
+  entries.clear();
 
   if (validTracks.length === 0) {
     const firstReason = skippedTracks[0]?.reason ?? 'No valid audio tracks found.';
@@ -702,4 +899,77 @@ export function parseZipBuffer(
       warnings,
     },
   };
+}
+
+export function parseZipEntries(
+  entries: Map<string, Uint8Array>,
+  fallbackName = 'Untitled crate',
+  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
+): RawParsedZipCrate {
+  const manifestPath = findManifestPath(entries);
+  const manifestBytes = entries.get(manifestPath)!;
+  return buildCrateFromEntries(
+    entries,
+    manifestPath,
+    manifestBytes,
+    fallbackName,
+    limits,
+    (v) => v.byteLength,
+  );
+}
+
+export function parseZipBuffer(
+  zipBytes: Uint8Array,
+  fallbackName = 'Untitled crate',
+  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
+): RawParsedZipCrate {
+  const entries = extractZipEntriesStreaming(zipBytes, limits);
+  return parseZipEntries(entries, fallbackName, limits);
+}
+
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(new Uint8Array(reader.result));
+      } else {
+        reject(new ZipImportError('Could not read manifest from archive.'));
+      }
+    };
+    reader.onerror = () =>
+      reject(reader.error ?? new ZipImportError('Could not read manifest from archive.'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+export async function parseZipStream(
+  stream: ReadableStream<Uint8Array>,
+  fallbackName = 'Untitled crate',
+  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
+  knownSizeBytes?: number,
+  signal?: AbortSignal,
+): Promise<ParsedZipCrate> {
+  const entries = await extractZipBlobsFromStream(stream, limits, knownSizeBytes, signal);
+  const manifestPath = findManifestPath(entries);
+  const manifestBlob = entries.get(manifestPath)!;
+  const maxManifestBytes = limits.maxManifestBytes ?? DEFAULT_MAX_MANIFEST_BYTES;
+  if (manifestBlob.size > maxManifestBytes) {
+    entries.clear();
+    throw new ZipImportError(
+      `The crate manifest exceeds the ${formatLimitSize(maxManifestBytes)} limit.`,
+    );
+  }
+  const manifestBytes = await readBlobBytes(manifestBlob);
+  return buildCrateFromEntries(
+    entries,
+    manifestPath,
+    manifestBytes,
+    fallbackName,
+    limits,
+    (b) => b.size,
+  );
 }

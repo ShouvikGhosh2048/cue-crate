@@ -5,6 +5,7 @@ import { zipSync } from 'fflate';
 import {
   DEFAULT_ZIP_LIMITS,
   parseZipBuffer,
+  parseZipStream,
   ZipImportError,
 } from '../zipParserCore';
 import { DEFAULT_STEP_DURATIONS } from '../../types/crate';
@@ -112,8 +113,104 @@ describe('zipParserCore', () => {
     expect(() => parseZipBuffer(zipSync(files), 'test', limits)).toThrow(/2 tracks/);
     expect(() => parseZipBuffer(zipSync({ ...files, '.DS_Store': fakeAudio }), 'test', limits))
       .toThrow(/2 files/);
-    expect(() => parseZipBuffer(zipSync({ 'crate.json': new Uint8Array(2 * 1024 * 1024 + 1) })))
-      .toThrow(/manifest exceeds/i);
+    expect(() =>
+      parseZipBuffer(zipSync({ 'crate.json': new Uint8Array(1024) }), 'test', {
+        ...DEFAULT_ZIP_LIMITS,
+        maxManifestBytes: 512,
+      }),
+    ).toThrow(/manifest exceeds/i);
+  });
+
+  it('extracts archives via ReadableStream identically to buffer parsing', async () => {
+    const zip = zipSync({
+      'crate.json': enc(
+        JSON.stringify({
+          name: 'Streamed Crate',
+          tracks: [{ file: 'audio/01.mp3', title: 'Stream Song', artist: 'Stream Band' }],
+        }),
+      ),
+      'audio/01.mp3': fakeAudio,
+    });
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const mid = Math.floor(zip.byteLength / 2);
+        controller.enqueue(zip.subarray(0, mid));
+        controller.enqueue(zip.subarray(mid));
+        controller.close();
+      },
+    });
+
+    const parsed = await parseZipStream(stream, 'stream.zip', DEFAULT_ZIP_LIMITS, zip.byteLength);
+    expect(parsed.manifest.name).toBe('Streamed Crate');
+    expect(parsed.manifest.tracks).toHaveLength(1);
+    const audioBlob = parsed.files.get('audio/01.mp3');
+    expect(audioBlob).toBeDefined();
+    const audioBytes = await new Promise<Uint8Array>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(audioBlob!);
+    });
+    expect(audioBytes).toEqual(fakeAudio);
+    expect(parsed.report.skippedTracks).toHaveLength(0);
+    expect(parsed.report.warnings).toHaveLength(0);
+  });
+
+  it('rejects immediately on invalid streamed entry without waiting for further reads', async () => {
+    const badZip = zipSync({
+      '../evil.mp3': fakeAudio,
+      'crate.json': enc(JSON.stringify({ tracks: [] })),
+    });
+
+    let cancelCount = 0;
+    let pullCount = 0;
+    const stalledStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pullCount += 1;
+        if (pullCount === 1) {
+          controller.enqueue(badZip);
+        }
+        // Intentionally never enqueue or close on subsequent pulls (simulates stalled stream).
+      },
+      cancel() {
+        cancelCount += 1;
+      },
+    });
+
+    await expect(
+      parseZipStream(stalledStream, 'bad.zip', DEFAULT_ZIP_LIMITS),
+    ).rejects.toBeInstanceOf(ZipImportError);
+    expect(cancelCount).toBe(1);
+  });
+
+  it('enforces size limits on ignored system entries and aborts stalled streams via AbortSignal', async () => {
+    const oversizedIgnored = zipSync({
+      '__MACOSX/._junk': new Uint8Array(512),
+      'crate.json': enc(JSON.stringify({ tracks: [{ file: 'a.mp3', title: 'A', artist: 'B' }] })),
+      'a.mp3': fakeAudio,
+    });
+    expect(() =>
+      parseZipBuffer(oversizedIgnored, 'test.zip', {
+        ...DEFAULT_ZIP_LIMITS,
+        maxSingleFileBytes: 128,
+      }),
+    ).toThrow(/per-file size limit/i);
+
+    const controller = new AbortController();
+    const stalledForever = new ReadableStream<Uint8Array>({
+      pull() {
+        // Never resolves or enqueues.
+      },
+      cancel() {
+        // Stalled cancel() must not block AbortError propagation.
+        return new Promise<void>(() => {});
+      },
+    });
+    setTimeout(() => controller.abort(), 10);
+    await expect(
+      parseZipStream(stalledForever, 'stalled.zip', DEFAULT_ZIP_LIMITS, undefined, controller.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
   });
 
   it('validates the six-stage stepDurations contract and warns on invalid values', () => {
