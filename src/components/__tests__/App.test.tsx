@@ -1,12 +1,21 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { zipSync } from 'fflate';
 import { App } from '../../App';
 import { CueAudioEngine } from '../../audio/engine';
 import { LoadCrateModal } from '../LoadCrateModal';
+import { RevealPanel } from '../RevealPanel';
+import { TrackCombobox } from '../TrackCombobox';
 import { DEFAULT_ZIP_LIMITS } from '../../lib/zipParserCore';
+import {
+  createEmptyStats,
+  DEFAULT_STEP_DURATIONS,
+  type RoundState,
+  type TrackItem,
+} from '../../types/crate';
 
 class MockAudioBufferSourceNode {
   buffer: AudioBuffer | null = null;
@@ -49,63 +58,110 @@ class MockAudioContext {
 }
 
 describe('CueCrate App integration', () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
   beforeEach(() => {
     window.localStorage.clear();
+    window.history.replaceState({}, '', '/');
+
     const demoZip = readFileSync(resolve(process.cwd(), 'public/demo-crate.zip'));
     const demoBuf = demoZip.buffer.slice(
       demoZip.byteOffset,
       demoZip.byteOffset + demoZip.byteLength,
     );
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => ({
-        ok: true,
-        status: 200,
-        arrayBuffer: async () => demoBuf.slice(0),
-      })),
-    );
+    fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      blob: async () => new Blob([demoBuf.slice(0)], { type: 'application/zip' }),
+      arrayBuffer: async () => demoBuf.slice(0),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
     Object.defineProperty(window, 'AudioContext', {
       writable: true,
       value: MockAudioContext,
     });
   });
 
-  it('boots with the demo crate, plays through 6 skips to reveal, and starts next track', async () => {
+  it('lands on the homepage without fetching the demo, previews the agent prompt, and opens the demo on click', async () => {
     const user = userEvent.setup();
     render(<App />);
 
-    // Demo crate loads and renders its title
+    // Homepage renders without fetching demo-crate.zip eagerly
+    expect(
+      screen.getByRole('heading', {
+        name: /Guess your own music library, one cue at a time/i,
+      }),
+    ).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Light / Dark theme toggle defaults to dark, switches cleanly, and persists
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    await user.click(screen.getByRole('button', { name: /^Light$/i }));
+    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(window.localStorage.getItem('cuecrate:v1:theme')).toBe('light');
+    await user.click(screen.getByRole('button', { name: /^Dark$/i }));
+    expect(document.documentElement.dataset.theme).toBe('dark');
+
+    // Top CTA Copy agent prompt copies prompt cleanly (or falls back gracefully)
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    await user.click(screen.getByRole('button', { name: /Copy agent prompt/i }));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole('button', { name: /Copied prompt/i }),
+    ).toBeInTheDocument();
+
+    // Preview self-contained AI agent prompt
+    await user.click(screen.getByRole('button', { name: /Preview prompt/i }));
+    expect(screen.getByText(/Build a CueCrate \.zip music pack/i)).toBeInTheDocument();
+
+    // Clicking Try demo crate fetches demo-crate.zip and enters Play view
+    await user.click(screen.getByRole('button', { name: /Try demo crate/i }));
+
     await waitFor(() => {
       expect(
         screen.getByRole('heading', { name: /Classical Masterworks \(Demo\)/i }),
       ).toBeInTheDocument();
     });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Wait for active track decoding to finish so Skip/Play become enabled
-    const playBtn = await waitFor(() => {
-      const btn = screen.getByRole('button', { name: /Play 1s audio cue/i });
-      expect(btn).toBeEnabled();
-      return btn;
-    });
+    // Wait for active track decoding so Play/Skip become enabled
+    const playBtn = await waitFor(
+      () => {
+        const btn = screen.getByRole('button', { name: /Play 1s audio cue/i });
+        expect(btn).toBeEnabled();
+        return btn;
+      },
+      { timeout: 5_000 },
+    );
 
-    // Clicking Play invokes Web Audio playback
     await user.click(playBtn);
     expect(
       screen.getByRole('button', { name: /Stop cue playback/i }),
     ).toBeInTheDocument();
 
-    // Open Filters & mode drawer and verify Cue Mode + Tag filter pills render
+    // Open Filters & mode drawer and build an AND group filter
     await user.click(screen.getByRole('button', { name: /Filters & mode/i }));
     expect(screen.getByRole('radio', { name: 'Random clip' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /classical/i })).toBeInTheDocument();
+    const classicalBtn = screen.getByRole('button', { name: /^classical\s+\d+$/i });
+    await user.click(classicalBtn);
+    expect(screen.getByRole('button', { name: /AND group/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /AND group/i }));
+    expect(screen.getByText(/Pick a tag below/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Reset tags/i }));
 
-    // Skip 6 times to trigger immediate round end
+    // Wait for track ready after filter reset, then skip 6 times to reveal
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Skip \(/i })).toBeEnabled();
+    });
     for (let i = 0; i < 5; i++) {
       await user.click(screen.getByRole('button', { name: /Skip \(/i }));
     }
     await user.click(screen.getByRole('button', { name: /Give up/i }));
 
-    // Reveal panel appears with Copy result and Next track
     expect(screen.getByText(/Out of guesses/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Copy result/i })).toBeInTheDocument();
 
@@ -113,11 +169,21 @@ describe('CueCrate App integration', () => {
     await waitFor(() => {
       expect(screen.getByRole('combobox')).toBeInTheDocument();
     });
-  });
 
-  it('supports WAI-ARIA combobox search and selection', async () => {
+    // Clicking the CueCrate wordmark returns to Home with a Resume button (without re-fetching demo)
+    await user.click(screen.getByRole('button', { name: /^CueCrate$/i }));
+    expect(
+      screen.getByRole('button', { name: /Resume Classical Masterworks/i }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Try demo crate/i }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  }, 15_000);
+
+  it('supports WAI-ARIA combobox search and selection after opening the demo', async () => {
     const user = userEvent.setup();
     render(<App />);
+
+    await user.click(screen.getByRole('button', { name: /Try demo crate/i }));
 
     const combo = await waitFor(() => {
       const input = screen.getByRole('combobox');
@@ -136,7 +202,6 @@ describe('CueCrate App integration', () => {
     await user.keyboard('{ArrowDown}{Enter}');
     await user.click(screen.getByRole('button', { name: /Guess track/i }));
 
-    // Either solved or marked Right artist / Miss in guess row 1
     expect(
       screen.getByText(/Correct|Right artist|Miss/i),
     ).toBeInTheDocument();
@@ -152,13 +217,283 @@ describe('CueCrate App integration', () => {
     engine.dispose();
   });
 
+  it('captures audio-clock stoppedAt when full playback ends without animation frames (hidden tab)', async () => {
+    let createdCtx: MockAudioContext | null = null;
+    let createdSource: MockAudioBufferSourceNode | null = null;
+    class TrackingAudioContext extends MockAudioContext {
+      constructor() {
+        super();
+        createdCtx = this;
+        this.createBufferSource = vi.fn(() => {
+          createdSource = new MockAudioBufferSourceNode();
+          return createdSource;
+        });
+      }
+    }
+    Object.defineProperty(window, 'AudioContext', {
+      writable: true,
+      value: TrackingAudioContext,
+    });
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation(() => 1);
+
+    try {
+      const engine = new CueAudioEngine();
+      await engine.decodeTrack('hidden-tab-track', new Blob(['test']));
+      await engine.playFullFrom(15);
+
+      // Simulate hidden tab: audio clock advances to end (18s) with zero rAF ticks
+      createdCtx!.currentTime = 3;
+      createdSource!.onended?.();
+
+      const snap = engine.getSnapshot();
+      expect(snap.isPlaying).toBe(false);
+      expect(snap.stoppedAt).toBe(18);
+
+      // Repeat stop() while idle does not overwrite stoppedAt
+      engine.stop();
+      expect(engine.getSnapshot().stoppedAt).toBe(18);
+      engine.dispose();
+    } finally {
+      rafSpy.mockRestore();
+    }
+  });
+
   it('rejects oversized local files before reading their contents', () => {
     const read = vi.fn();
-    render(<LoadCrateModal crates={[]} onClose={vi.fn()} onImported={vi.fn()} onDeleted={vi.fn()} />);
+    render(
+      <LoadCrateModal
+        crates={[]}
+        onClose={vi.fn()}
+        onImported={vi.fn()}
+        onCloseCrate={vi.fn()}
+      />,
+    );
     fireEvent.drop(screen.getByText(/Drop a .zip archive/), {
-      dataTransfer: { files: [{ size: DEFAULT_ZIP_LIMITS.maxCompressedBytes + 1, arrayBuffer: read }] },
+      dataTransfer: {
+        files: [
+          {
+            size: DEFAULT_ZIP_LIMITS.maxCompressedBytes + 1,
+            arrayBuffer: read,
+            slice: read,
+          },
+        ],
+      },
     });
     expect(screen.getByRole('alert')).toHaveTextContent(/compressed size limit/);
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it('skips a damaged zip entry instead of leaving the round stuck', async () => {
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const audioBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04]);
+    const zip = zipSync(
+      {
+        'crate.json': enc(
+          JSON.stringify({
+            name: 'Damaged Entry Crate',
+            tracks: [
+              { file: 'bad.mp3', title: 'Bad Track', artist: 'Artist A' },
+              { file: 'good.mp3', title: 'Good Track', artist: 'Artist B' },
+            ],
+          }),
+        ),
+        'bad.mp3': audioBytes,
+        'good.mp3': audioBytes,
+      },
+      { level: 0 },
+    );
+
+    // Corrupt local file header signature for bad.mp3 (second LFH)
+    const dv = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+    let badLfhOffset = -1;
+    const eocd = zip.byteLength - 22;
+    let cursor = dv.getUint32(eocd + 16, true);
+    const cdEnd = cursor + dv.getUint32(eocd + 12, true);
+    while (cursor < cdEnd) {
+      const nameLen = dv.getUint16(cursor + 28, true);
+      const extraLen = dv.getUint16(cursor + 30, true);
+      const commentLen = dv.getUint16(cursor + 32, true);
+      const name = new TextDecoder().decode(zip.subarray(cursor + 46, cursor + 46 + nameLen));
+      if (name === 'bad.mp3') {
+        badLfhOffset = dv.getUint32(cursor + 42, true);
+      }
+      cursor += 46 + nameLen + extraLen + commentLen;
+    }
+    expect(badLfhOffset).toBeGreaterThan(0);
+    zip[badLfhOffset] = 0x00; // corrupt LFH magic
+
+    // Force shuffle to pick bad.mp3 first
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.99);
+    try {
+      const user = userEvent.setup();
+      render(<App />);
+      await user.click(screen.getByRole('button', { name: /Load your crate/i }));
+
+      const file = new File([zip as BlobPart], 'damaged.zip', { type: 'application/zip' });
+      fireEvent.drop(screen.getByText(/Drop a .zip archive/), {
+        dataTransfer: { files: [file] },
+      });
+
+      await waitFor(
+        () => {
+          expect(screen.getByRole('heading', { name: /Damaged Entry Crate/i })).toBeInTheDocument();
+          expect(screen.getByRole('button', { name: /Play 1s audio cue/i })).toBeEnabled();
+        },
+        { timeout: 5_000 },
+      );
+      expect(screen.getByText(/its file in the \.zip is damaged/i)).toBeInTheDocument();
+    } finally {
+      randomSpy.mockRestore();
+    }
+  });
+
+  it('aborts a slow demo fetch when the user imports their own crate first', async () => {
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const userZip = zipSync(
+      {
+        'crate.json': enc(
+          JSON.stringify({
+            name: 'User Custom Crate',
+            tracks: [{ file: 'u.mp3', title: 'User Song', artist: 'User Artist' }],
+          }),
+        ),
+        'u.mp3': new Uint8Array([1, 2, 3, 4]),
+      },
+      { level: 0 },
+    );
+
+    const demoZip = readFileSync(resolve(process.cwd(), 'public/demo-crate.zip'));
+    const demoBuf = demoZip.buffer.slice(
+      demoZip.byteOffset,
+      demoZip.byteOffset + demoZip.byteLength,
+    );
+
+    let resolveDemoFetch!: () => void;
+    let demoAborted = false;
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+      init?.signal?.addEventListener('abort', () => {
+        demoAborted = true;
+      });
+      // Intentionally do NOT reject on abort so resolving later independently tests post-abort guards
+      return new Promise((resolveFetch) => {
+        resolveDemoFetch = () => {
+          resolveFetch({
+            ok: true,
+            status: 200,
+            blob: async () => new Blob([demoBuf.slice(0)], { type: 'application/zip' }),
+          });
+        };
+      });
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Start slow demo download
+    await user.click(screen.getByRole('button', { name: /Try demo crate/i }));
+
+    // While demo is in-flight, load a local crate instead
+    await user.click(screen.getByRole('button', { name: /Load your crate/i }));
+    const file = new File([userZip as BlobPart], 'user.zip', { type: 'application/zip' });
+    fireEvent.drop(screen.getByText(/Drop a .zip archive/), {
+      dataTransfer: { files: [file] },
+    });
+
+    await waitFor(
+      () => {
+        expect(screen.getByRole('heading', { name: /User Custom Crate/i })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /Play 1s audio cue/i })).toBeEnabled();
+      },
+      { timeout: 5_000 },
+    );
+    expect(demoAborted).toBe(true);
+
+    // Even if a fetch implementation ignores AbortSignal and resolves afterwards, user crate stays active
+    await act(async () => {
+      resolveDemoFetch();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('heading', { name: /User Custom Crate/i })).toBeInTheDocument();
+  });
+
+  it('submits the highlighted combobox match on Guess track and toggles RevealPanel with Space', async () => {
+    const tracks: TrackItem[] = [
+      { id: '1', file: '1.mp3', title: 'Alpha', artist: 'Band', tags: [], aliases: [] },
+      { id: '2', file: '2.mp3', title: 'Alpha Two', artist: 'Band', tags: [], aliases: [] },
+      { id: '3', file: '3.mp3', title: 'Alpha Three', artist: 'Band', tags: [], aliases: [] },
+    ];
+    const onSubmitGuess = vi.fn();
+    const user = userEvent.setup();
+    const { unmount } = render(
+      <TrackCombobox
+        tracks={tracks}
+        guessedTrackIds={new Set()}
+        skipIncrement={1}
+        disabled={false}
+        onSubmitGuess={onSubmitGuess}
+        onSkip={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByRole('combobox');
+    await user.click(input);
+    await user.type(input, 'Alpha');
+    // Match order: Alpha (exact), Alpha Three, Alpha Two -> 2x ArrowDown highlights index 2 (Alpha Two)
+    await user.keyboard('{ArrowDown}{ArrowDown}');
+    await user.click(screen.getByRole('button', { name: /Guess track/i }));
+    expect(onSubmitGuess).toHaveBeenCalledWith(tracks[1]);
+    unmount();
+
+    // RevealPanel Spacebar and seeking
+    const onPlayFull = vi.fn();
+    const onStopPlayback = vi.fn();
+    const revealRound: RoundState = {
+      crateId: 'c1',
+      revisionId: 'r1',
+      trackId: '1',
+      cueMode: 'intro',
+      cueOffset: 0,
+      cueWarning: null,
+      effectiveSteps: DEFAULT_STEP_DURATIONS,
+      stageIndex: 0,
+      guesses: [
+        {
+          kind: 'guess',
+          stageIndex: 0,
+          trackId: '1',
+          title: 'Alpha',
+          artist: 'Band',
+          outcome: 'exact',
+        },
+      ],
+      status: 'won',
+      statsRecorded: true,
+      activeTagGroups: [],
+    };
+    render(
+      <RevealPanel
+        crateName="Test"
+        track={tracks[0]!}
+        round={revealRound}
+        stats={createEmptyStats()}
+        coverUrl={null}
+        trackDuration={30}
+        playback={{ isPlaying: false, mode: 'idle', position: 0, duration: 30, stoppedAt: null }}
+        onPlayFull={onPlayFull}
+        onStopPlayback={onStopPlayback}
+        onNextTrack={vi.fn()}
+      />,
+    );
+
+    const slider = screen.getByRole('slider', { name: /Seek revealed track/i });
+    fireEvent.change(slider, { target: { value: '12' } });
+    expect(onPlayFull).toHaveBeenCalledTimes(1);
+    expect(onPlayFull).toHaveBeenLastCalledWith(12);
+
+    fireEvent.keyDown(window, { code: 'Space', key: ' ' });
+    expect(onPlayFull).toHaveBeenCalledTimes(2);
+    expect(onPlayFull).toHaveBeenLastCalledWith(12);
   });
 });

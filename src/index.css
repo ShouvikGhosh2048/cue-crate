@@ -1,31 +1,214 @@
 @import "tailwindcss";
 
-:root {
-  /* Core 5-color listening-booth palette */
-  --felt-mat: #12211b;
-  --sleeve-paper: #eae8e1;
-  --sleeve-inset: #dfddd5;
-  --vinyl-ink: #171c19;
-  --obi-cobalt: #1e4ad9;
+/* =====================================================================
+   DARK MODE (Default): Shibuya Kissaten Hi-Fi Receiver
+   Comfy walnut desk + brushed gunmetal faceplate + tungsten amber + teal
+   ===================================================================== */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --felt-mat: #171310;
+  --desk-grain: rgba(255, 255, 255, 0.015);
+  --sleeve-paper: #231e1a;
+  --faceplate-bg: linear-gradient(180deg, #27221d 0%, #231e1a 22%, #1f1a16 100%);
+  --faceplate-top-edge: rgba(243, 236, 225, 0.24);
+  --faceplate-inset: rgba(243, 236, 225, 0.07);
+  --sleeve-inset: #1b1613;
+  --sleeve-inset-hover: #2d2620;
+  --meter-band-bg: #181411;
+  --bay-card-bg: rgba(16, 13, 10, 0.72);
+  --surface-elevated: #14100d;
 
-  /* Semantic WCAG AA (>= 4.5:1) feedback tokens on both sleeve surfaces */
-  --stylus-red: #af3327;
-  --press-jade: #166b43;
-  --artist-ochre: #875500;
+  --vinyl-ink: #f3ece1;
+  --vinyl-ink-muted: #a89b8c;
 
-  /* Derived structural tones */
-  --vinyl-ink-muted: #4b544f;
-  --sleeve-rule: #c8c5bb;
-  --sleeve-rule-strong: #79796f;
-  --obi-cobalt-hover: #173bb2;
-  --felt-mat-edge: #1b3128;
+  /* Burnished tungsten amber primary CTA with dark espresso ink (8.5:1) */
+  --obi-cobalt: #e89f34;
+  --obi-cobalt-hover: #f2ae49;
+  --btn-primary-fg: #1a130c;
+  --btn-primary-border: #c9821e;
+  --accent-text: #e89f34;
+
+  /* Secondary & tertiary tactile receiver switches */
+  --btn-sec-bg: #2b241e;
+  --btn-sec-hover: #352c25;
+  --btn-sec-ink: #f3ece1;
+  --btn-sec-border: rgba(243, 236, 225, 0.22);
+  --btn-sec-hover-border: rgba(243, 236, 225, 0.36);
+
+  --btn-ter-bg: rgba(243, 236, 225, 0.03);
+  --btn-ter-hover: rgba(243, 236, 225, 0.075);
+  --btn-ter-ink: #f3ece1;
+  --btn-ter-border: rgba(243, 236, 225, 0.14);
+
+  /* Semantic WCAG AA feedback tokens */
+  --stylus-red: #e06558;
+  --btn-danger-fg: #1a130c;
+  --press-jade: #7eb587;
+  --artist-ochre: #e89f34;
+
+  /* Warm neutral tag chip & muted warm-sage accents (zero neon green) */
+  --riso-coral-vivid: #e89f34;
+  --riso-mint-wash: rgba(243, 236, 225, 0.06);
+  --riso-mint-wash-hover: rgba(243, 236, 225, 0.11);
+  --riso-mint-border: rgba(243, 236, 225, 0.18);
+  --riso-mint-fg: #e8dfd2;
+
+  /* Warm soft borders & structural rules */
+  --border-ink: rgba(243, 236, 225, 0.2);
+  --sleeve-rule: rgba(243, 236, 225, 0.11);
+  --sleeve-rule-strong: rgba(243, 236, 225, 0.22);
+
+  /* Tab strip & top bar tokens */
+  --felt-mat-edge: #221d19;
+  --felt-mat-edge-hover: #2d2620;
+  --felt-ink: #f3ece1;
+  --felt-ink-muted: #a89b8c;
+  --felt-border: rgba(243, 236, 225, 0.16);
+
+  /* Theme toggle & prompt drawer */
+  --toggle-track: #221d19;
+  --toggle-active-bg: #f3ece1;
+  --toggle-active-fg: #1a130c;
+  --drawer-bg: #120e0b;
+  --drawer-border: rgba(243, 236, 225, 0.18);
+  --drawer-head: #d9b67d;
+  --drawer-code: rgba(243, 236, 225, 0.92);
+
+  /* Soft cozy shadows & flat matte washes (zero neon glow) */
+  --sleeve-shadow: 0 12px 28px rgba(0, 0, 0, 0.38);
+  --bay-inset-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.35);
+  --obi-wash: rgba(232, 159, 52, 0.13);
+  --obi-wash-subtle: rgba(232, 159, 52, 0.1);
+  --jade-wash: rgba(126, 181, 135, 0.055);
+  --ochre-wash: rgba(232, 159, 52, 0.1);
+  --rose-wash: rgba(224, 101, 88, 0.09);
+  --ink-divider: rgba(243, 236, 225, 0.2);
+  --hatch-stroke: rgba(243, 236, 225, 0.08);
+  --backdrop-scrim: rgba(12, 9, 7, 0.78);
+
+  /* Dark-glass Fluoroscan Cue Strip tokens (matte warm sage + amber, zero glow) */
+  --glass-border: rgba(243, 236, 225, 0.18);
+  --strip-locked-bg: #120e0b;
+  --strip-unlocked-bg: rgba(243, 236, 225, 0.05);
+  --strip-played-bg: rgba(126, 181, 135, 0.11);
+  --strip-bar-played: #7eb587;
+  --strip-bar-unlocked: #e89f34;
+  --strip-gate-ink: #e89f34;
+  --strip-playhead: #f7f1e6;
+
+  /* Receiver logo tokens */
+  --logo-body: #231e1a;
+  --logo-stroke: #e89f34;
+  --logo-dial-left: #f3ece1;
+  --logo-bar: #a89b8c;
 
   /* Type families */
   --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
-  --font-body: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* =====================================================================
+   LIGHT MODE: Brushed Champagne-Silver 1970s Hi-Fi Receiver
+   Warm champagne aluminum + alabaster bays + espresso ink + dark-glass VU
+   ===================================================================== */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --felt-mat: #dcd6cb;
+  --desk-grain: rgba(29, 25, 21, 0.022);
+  --sleeve-paper: #ece7df;
+  --faceplate-bg: linear-gradient(180deg, #f4f1eb 0%, #ece7df 22%, #e5e0d6 100%);
+  --faceplate-top-edge: rgba(255, 255, 255, 0.85);
+  --faceplate-inset: rgba(255, 255, 255, 0.65);
+  --sleeve-inset: #e2ddd3;
+  --sleeve-inset-hover: #d8d2c6;
+  --meter-band-bg: #dfd9ce;
+  --bay-card-bg: #f7f5f0;
+  --surface-elevated: #f7f5f0;
+
+  --vinyl-ink: #1d1915;
+  --vinyl-ink-muted: #52493f;
+
+  --obi-cobalt: #e29424;
+  --obi-cobalt-hover: #d48618;
+  --btn-primary-fg: #1a130c;
+  --btn-primary-border: #b57010;
+  --accent-text: #8a4a05;
+
+  --btn-sec-bg: #25201b;
+  --btn-sec-hover: #352e27;
+  --btn-sec-ink: #f7f5f0;
+  --btn-sec-border: #191511;
+  --btn-sec-hover-border: #191511;
+
+  --btn-ter-bg: #f7f5f0;
+  --btn-ter-hover: #ffffff;
+  --btn-ter-ink: #1d1915;
+  --btn-ter-border: rgba(29, 25, 21, 0.22);
+
+  --stylus-red: #b53429;
+  --btn-danger-fg: #f7f5f0;
+  --press-jade: #2e6d4b;
+  --artist-ochre: #8a4a05;
+
+  --riso-coral-vivid: #c97a12;
+  --riso-mint-wash: rgba(29, 25, 21, 0.06);
+  --riso-mint-wash-hover: rgba(29, 25, 21, 0.11);
+  --riso-mint-border: rgba(29, 25, 21, 0.18);
+  --riso-mint-fg: #2b241e;
+
+  --border-ink: rgba(29, 25, 21, 0.19);
+  --sleeve-rule: rgba(29, 25, 21, 0.12);
+  --sleeve-rule-strong: rgba(29, 25, 21, 0.24);
+
+  --felt-mat-edge: #e5e0d6;
+  --felt-mat-edge-hover: #f2eee6;
+  --felt-ink: #1d1915;
+  --felt-ink-muted: #52493f;
+  --felt-border: rgba(29, 25, 21, 0.18);
+
+  --toggle-track: #e2ddd3;
+  --toggle-active-bg: #1d1915;
+  --toggle-active-fg: #f7f5f0;
+  --drawer-bg: #1d1915;
+  --drawer-border: rgba(29, 25, 21, 0.25);
+  --drawer-head: #e2c28d;
+  --drawer-code: rgba(247, 245, 240, 0.94);
+
+  --sleeve-shadow: 0 10px 26px rgba(29, 25, 21, 0.1);
+  --bay-inset-shadow: inset 0 1px 4px rgba(29, 25, 21, 0.08);
+  --obi-wash: rgba(158, 86, 6, 0.1);
+  --obi-wash-subtle: rgba(158, 86, 6, 0.09);
+  --jade-wash: rgba(46, 109, 75, 0.06);
+  --ochre-wash: rgba(158, 86, 6, 0.08);
+  --rose-wash: rgba(181, 52, 41, 0.07);
+  --ink-divider: rgba(243, 236, 225, 0.2);
+  --hatch-stroke: rgba(243, 236, 225, 0.08);
+  --backdrop-scrim: rgba(29, 25, 21, 0.54);
+
+  /* Inset dark-glass VU window stays deep smoked glass on brushed silver */
+  --glass-border: rgba(29, 25, 21, 0.36);
+  --strip-locked-bg: #161310;
+  --strip-unlocked-bg: rgba(243, 236, 225, 0.05);
+  --strip-played-bg: rgba(126, 181, 135, 0.11);
+  --strip-bar-played: #7eb587;
+  --strip-bar-unlocked: #e89f34;
+  --strip-gate-ink: #e89f34;
+  --strip-playhead: #f7f1e6;
+
+  --logo-body: #ece7df;
+  --logo-stroke: #1d1915;
+  --logo-dial-left: #1d1915;
+  --logo-bar: #52493f;
 }
 
 @layer base {
+  html {
+    scrollbar-gutter: stable;
+    scrollbar-color: var(--vinyl-ink-muted) transparent;
+  }
+
   html,
   body {
     margin: 0;
@@ -36,15 +219,18 @@
     font-size: 16px;
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
+    transition: background-color 160ms ease, color 160ms ease;
   }
 
-  /* Subtle woven turntable-felt texture using pure repeating gradients (zero decorative glow) */
+  /* Subtle warm brushed grain along the walnut/champagne desk */
   body {
-    background-image: radial-gradient(
-      rgba(234, 232, 225, 0.035) 1px,
-      transparent 0
+    background-image: repeating-linear-gradient(
+      90deg,
+      var(--desk-grain) 0px,
+      var(--desk-grain) 1px,
+      transparent 1px,
+      transparent 11px
     );
-    background-size: 14px 14px;
   }
 
   h1,
@@ -52,6 +238,11 @@
   h3,
   .font-display {
     font-family: var(--font-display);
+  }
+
+  .font-mono-meter {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   .tabular-nums {
@@ -66,7 +257,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--obi-cobalt);
+    outline: 2px solid var(--accent-text);
     outline-offset: 2px;
   }
 
@@ -74,27 +265,49 @@
     overflow: hidden;
   }
 
-  /* Inset rings stay visible inside the horizontally scrolling tab strip. */
-  nav button:focus-visible {
-    outline-color: var(--sleeve-paper);
-    outline-offset: -4px;
+  html[data-theme="light"]:has(dialog:modal) {
+    background-color: #746e67;
   }
 
-  nav [aria-selected="true"]:focus-visible {
-    outline-color: var(--obi-cobalt);
+  html[data-theme="dark"]:has(dialog:modal) {
+    background-color: #0e0b09;
+  }
+
+  nav [role="tablist"] button:focus-visible {
+    outline-offset: -2px;
   }
 }
 
-/* Masked locked cue-strip hatching */
+/* Masked locked cue-strip hatching inside the smoked-glass window */
 .cue-locked-hatch {
-  background-color: var(--sleeve-inset);
+  background-color: var(--strip-locked-bg);
   background-image: repeating-linear-gradient(
-    -55deg,
-    rgba(23, 28, 25, 0.06),
-    rgba(23, 28, 25, 0.06) 4px,
-    transparent 4px,
-    transparent 10px
+    -45deg,
+    var(--hatch-stroke),
+    var(--hatch-stroke) 2px,
+    transparent 2px,
+    transparent 8px
   );
+}
+
+/* Recessed smoked-glass Fluoroscan Cue Strip window */
+.fluoroscan-window {
+  background-color: var(--strip-locked-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.55);
+}
+
+.fluoroscan-window::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 20px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.05) 0%,
+    transparent 100%
+  );
+  pointer-events: none;
 }
 
 /* Crate tabs scroll sideways without a visible scrollbar */
@@ -102,14 +315,88 @@
   scrollbar-width: none;
 }
 
-/* Subtle sleeve edge lift on felt mat */
-.record-sleeve {
-  background-color: var(--sleeve-paper);
-  border: 1px solid rgba(23, 28, 25, 0.14);
-  box-shadow: 0 18px 42px -20px rgba(0, 0, 0, 0.55);
+.tab-scroller::-webkit-scrollbar {
+  display: none;
 }
 
-/* Indeterminate progress animation for URL imports without Content-Length */
+/* Brushed Hi-Fi receiver faceplate surface */
+.record-sleeve {
+  background: var(--faceplate-bg);
+  border: 1px solid var(--border-ink);
+  border-top-color: var(--faceplate-top-edge);
+  box-shadow:
+    var(--sleeve-shadow),
+    inset 0 1px 0 var(--faceplate-inset);
+}
+
+/* Warm tungsten-amber tactile primary switch (zero neon glow) */
+.riso-btn-primary {
+  background-color: var(--obi-cobalt);
+  color: var(--btn-primary-fg);
+  border: 1px solid var(--btn-primary-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.riso-btn-primary:hover:not(:disabled) {
+  background-color: var(--obi-cobalt-hover);
+}
+
+.riso-btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Warm-tinted range scrubber matching the receiver palette (WebKit + Firefox) */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--obi-cobalt) 0%,
+    var(--obi-cobalt) var(--range-progress, 0%),
+    var(--sleeve-rule-strong) var(--range-progress, 0%),
+    var(--sleeve-rule-strong) 100%
+  );
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 14px;
+  width: 14px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--obi-cobalt);
+  margin-top: -4.5px;
+}
+
+input[type="range"]::-moz-range-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--sleeve-rule-strong);
+}
+
+input[type="range"]::-moz-range-progress {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--obi-cobalt);
+}
+
+input[type="range"]::-moz-range-thumb {
+  height: 14px;
+  width: 14px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--obi-cobalt);
+}
+
+/* Indeterminate progress animation for local archive indexing */
 @keyframes cue-indeterminate {
   0% {
     transform: translateX(-100%);

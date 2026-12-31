@@ -1,9 +1,9 @@
-import { Unzip, UnzipInflate, UnzipPassThrough } from 'fflate';
+import { Inflate } from 'fflate';
 import {
   DEFAULT_STEP_DURATIONS,
   type CrateManifest,
+  type CrateSource,
   type CueMode,
-  type ImportReport,
   type ParsedZipCrate,
   type SkippedTrackNotice,
   type StepDurations,
@@ -19,6 +19,10 @@ export interface ZipSafetyLimits {
 }
 
 export const DEFAULT_MAX_MANIFEST_BYTES = 8 * 1024 * 1024; // 8 MiB
+const MAX_CENTRAL_DIRECTORY_BYTES = 64 * 1024 * 1024; // 64 MiB
+const EOCD_MIN_SIZE = 22;
+const EOCD_MAX_SEARCH = 65535 + EOCD_MIN_SIZE;
+const INFLATE_SLICE_SIZE = 8 * 1024;
 
 export const DEFAULT_ZIP_LIMITS: ZipSafetyLimits = {
   maxCompressedBytes: 1536 * 1024 * 1024, // 1.5 GiB
@@ -59,17 +63,86 @@ const IMAGE_EXTENSIONS = new Set([
 
 const MANIFEST_PRECEDENCE = ['crate.json', 'manifest.json', 'tracks.json'] as const;
 
-export interface RawParsedZipCrate {
-  manifest: CrateManifest;
-  files: Map<string, Uint8Array>;
-  totalBytes: number;
-  report: ImportReport;
-}
-
 export class ZipImportError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ZipImportError';
+  }
+}
+
+export class ZipSourceReadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ZipSourceReadError';
+  }
+}
+
+interface ZipEntryMeta {
+  path: string;
+  compressionMethod: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
+
+function createAbortError(): DOMException {
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function toSafeNumber(value: bigint, label: string): number {
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new ZipImportError(`Zip archive ${label} exceeds safe integer bounds.`);
+  }
+  return Number(value);
+}
+
+async function readBlobSlice(
+  blob: Blob,
+  start: number,
+  end: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+  if (start < 0 || end < start || end > blob.size) {
+    throw new ZipImportError('Zip archive header points outside the file bounds.');
+  }
+
+  const slice = blob.slice(start, end);
+  try {
+    let buffer: ArrayBuffer;
+    if (typeof slice.arrayBuffer === 'function') {
+      buffer = await slice.arrayBuffer();
+    } else {
+      buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (reader.result instanceof ArrayBuffer) {
+            resolve(reader.result);
+          } else {
+            reject(new Error('Could not read archive bytes.'));
+          }
+        };
+        reader.onerror = () =>
+          reject(reader.error ?? new Error('Could not read archive bytes.'));
+        reader.readAsArrayBuffer(slice);
+      });
+    }
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    return new Uint8Array(buffer);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    if (err instanceof ZipImportError) {
+      throw err;
+    }
+    throw new ZipSourceReadError(
+      'Could not read the .zip. If it moved or changed, load it again.',
+    );
   }
 }
 
@@ -88,7 +161,9 @@ export function normalizeZipPath(rawPath: string): string {
   for (const segment of rawSegments) {
     if (!segment || segment === '.') continue;
     if (segment === '..') {
-      throw new ZipImportError(`Archive contains a disallowed parent path traversal: "${rawPath}".`);
+      throw new ZipImportError(
+        `Archive contains a disallowed parent path traversal: "${rawPath}".`,
+      );
     }
     normalizedSegments.push(segment);
   }
@@ -288,346 +363,482 @@ function slugifyId(input: string): string {
   return base || 'track';
 }
 
-interface StreamingUnzipSession<T> {
-  push: (chunk: Uint8Array, final: boolean) => void;
-  finish: () => Map<string, T>;
-}
-
-function createStreamingUnzipSession<T>(
-  limits: ZipSafetyLimits,
-  finalizeEntry: (normalizedPath: string, chunks: Uint8Array[], fileBytes: number) => T,
-): StreamingUnzipSession<T> {
-  const entries = new Map<string, T>();
-  let entryCount = 0;
-  let totalExtracted = 0;
+function inflateBounded(
+  compressed: Uint8Array,
+  maxBytes: number,
+  overflowMessage: string,
+  entryPath: string,
+): Uint8Array[] {
+  const chunks: Uint8Array[] = [];
+  let totalOut = 0;
   let fatalError: Error | null = null;
 
-  const unzipper = new Unzip((file) => {
+  const inflater = new Inflate((chunk, _final) => {
     if (fatalError) return;
-
-    // Even ignored records require parsing and count against the archive budget.
-    entryCount += 1;
-    if (entryCount > limits.maxEntries) {
-      fatalError = new ZipImportError(
-        `Archive exceeds the maximum of ${limits.maxEntries} files.`,
-      );
+    totalOut += chunk.byteLength;
+    if (totalOut > maxBytes) {
+      fatalError = new ZipImportError(overflowMessage);
       return;
     }
-
-    let normalized: string;
-    try {
-      normalized = normalizeZipPath(file.name);
-    } catch (err) {
-      fatalError = err instanceof Error ? err : new ZipImportError(String(err));
-      return;
-    }
-
-    const isIgnored = /[\\/]$/.test(file.name) || isIgnoredSystemEntry(normalized);
-
-    if (file.originalSize !== undefined && file.originalSize > limits.maxSingleFileBytes) {
-      fatalError = new ZipImportError(
-        `File "${normalized}" exceeds the per-file size limit.`,
-      );
-      return;
-    }
-
-    if (isIgnored) {
-      // Drain ignored entries so fflate does not buffer their compressed chunks internally.
-      let ignoredBytes = 0;
-      file.ondata = (err, chunk) => {
-        if (fatalError) return;
-        if (err) {
-          fatalError = new ZipImportError(
-            `Could not decompress "${normalized}": ${err.message}`,
-          );
-          return;
-        }
-        ignoredBytes += chunk.byteLength;
-        totalExtracted += chunk.byteLength;
-        if (ignoredBytes > limits.maxSingleFileBytes) {
-          fatalError = new ZipImportError(
-            `File "${normalized}" exceeds the ${formatLimitSize(limits.maxSingleFileBytes)} per-file size limit.`,
-          );
-          return;
-        }
-        if (totalExtracted > limits.maxExtractedBytes) {
-          fatalError = new ZipImportError(
-            `Uncompressed archive size exceeds the ${formatLimitSize(limits.maxExtractedBytes)} safety limit.`,
-          );
-        }
-      };
-      try {
-        file.start();
-      } catch {
-        // Ignore unsupported compression on macOS/system metadata entries.
-      }
-      return;
-    }
-
-    if (entries.has(normalized)) {
-      fatalError = new ZipImportError(
-        `Archive contains duplicate entry "${normalized}".`,
-      );
-      return;
-    }
-
-    let chunks: Uint8Array[] = [];
-    let fileBytes = 0;
-
-    file.ondata = (err, chunk, final) => {
-      if (fatalError) return;
-      if (err) {
-        fatalError = new ZipImportError(
-          `Could not decompress "${normalized}": ${err.message}`,
-        );
-        return;
-      }
-
-      fileBytes += chunk.byteLength;
-      totalExtracted += chunk.byteLength;
-
-      if (fileBytes > limits.maxSingleFileBytes) {
-        fatalError = new ZipImportError(
-          `File "${normalized}" exceeds the ${formatLimitSize(limits.maxSingleFileBytes)} per-file size limit.`,
-        );
-        return;
-      }
-
-      if (totalExtracted > limits.maxExtractedBytes) {
-        fatalError = new ZipImportError(
-          `Uncompressed archive size exceeds the ${formatLimitSize(limits.maxExtractedBytes)} safety limit.`,
-        );
-        return;
-      }
-
-      if (chunk.byteLength > 0) {
-        chunks.push(chunk);
-      }
-
-      if (final) {
-        entries.set(normalized, finalizeEntry(normalized, chunks, fileBytes));
-        chunks = [];
-      }
-    };
-
-    try {
-      file.start();
-    } catch (err) {
-      fatalError = new ZipImportError(
-        `Unsupported compression or corrupted entry "${normalized}": ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
+    if (chunk.byteLength > 0) {
+      chunks.push(chunk);
     }
   });
 
-  unzipper.register(UnzipPassThrough);
-  unzipper.register(UnzipInflate);
-
-  // DEFLATE can expand a single push over 1,000x before ondata sees it.
-  const SLICE_SIZE = 8 * 1024;
-
-  const push = (chunk: Uint8Array, final: boolean) => {
-    try {
-      if (chunk.byteLength === 0) {
+  try {
+    if (compressed.byteLength === 0) {
+      inflater.push(compressed, true);
+    } else {
+      for (let offset = 0; offset < compressed.byteLength; offset += INFLATE_SLICE_SIZE) {
         if (fatalError) throw fatalError;
-        if (final) {
-          unzipper.push(chunk, true);
-          if (fatalError) throw fatalError;
-        }
-        return;
-      }
-      for (let offset = 0; offset < chunk.byteLength; offset += SLICE_SIZE) {
-        if (fatalError) throw fatalError;
-        const end = Math.min(offset + SLICE_SIZE, chunk.byteLength);
-        const isFinalSlice = final && end === chunk.byteLength;
-        unzipper.push(chunk.subarray(offset, end), isFinalSlice);
+        const end = Math.min(offset + INFLATE_SLICE_SIZE, compressed.byteLength);
+        const isFinal = end === compressed.byteLength;
+        inflater.push(compressed.subarray(offset, end), isFinal);
         if (fatalError) throw fatalError;
       }
-    } catch (err) {
-      if (fatalError) throw fatalError;
-      if (err instanceof ZipImportError) throw err;
-      throw new ZipImportError(
-        `Could not read zip archive. Verify it is a valid .zip file (${
-          err instanceof Error ? err.message : String(err)
-        }).`,
-      );
     }
-  };
+  } catch (err) {
+    if (fatalError) throw fatalError;
+    if (err instanceof ZipImportError) throw err;
+    throw new ZipImportError(
+      `Could not decompress "${entryPath}": ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
 
-  const finish = (): Map<string, T> => {
-    if (fatalError) {
-      throw fatalError;
-    }
-    if (entries.size === 0) {
-      throw new ZipImportError('Archive contains no readable files.');
-    }
-    return entries;
-  };
-
-  return { push, finish };
+  if (fatalError) throw fatalError;
+  return chunks;
 }
 
-function mergeChunksToUint8Array(
-  _normalizedPath: string,
-  chunks: Uint8Array[],
-  fileBytes: number,
-): Uint8Array {
-  if (chunks.length === 1 && chunks[0]!.byteLength === fileBytes) {
+async function resolveEntryDataOffset(
+  blob: Blob,
+  entry: ZipEntryMeta,
+  signal?: AbortSignal,
+): Promise<number> {
+  if (entry.localHeaderOffset + 30 > blob.size) {
+    throw new ZipImportError(`Local file header for "${entry.path}" is truncated.`);
+  }
+  const lfh = await readBlobSlice(
+    blob,
+    entry.localHeaderOffset,
+    entry.localHeaderOffset + 30,
+    signal,
+  );
+  const view = new DataView(lfh.buffer, lfh.byteOffset, lfh.byteLength);
+  if (view.getUint32(0, true) !== 0x04034b50) {
+    throw new ZipImportError(`Corrupted local file header for "${entry.path}".`);
+  }
+  const lfhNameLen = view.getUint16(26, true);
+  const lfhExtraLen = view.getUint16(28, true);
+  const dataOffset = entry.localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+  if (dataOffset + entry.compressedSize > blob.size) {
+    throw new ZipImportError(`Entry "${entry.path}" extends past the end of the archive.`);
+  }
+  return dataOffset;
+}
+
+function maxCompressedBytesFor(maxUncompressedBytes: number): number {
+  // RFC 1951 worst-case Deflate overhead (~0.01%) plus 4 KiB framing headroom
+  return maxUncompressedBytes + Math.ceil(maxUncompressedBytes * 0.01) + 4096;
+}
+
+async function readEntryAsBytes(
+  blob: Blob,
+  entry: ZipEntryMeta,
+  maxBytes: number,
+  overflowMessage: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (entry.compressionMethod !== 0 && entry.compressionMethod !== 8) {
+    throw new ZipImportError(
+      `Unsupported compression method (${entry.compressionMethod}) for "${entry.path}".`,
+    );
+  }
+  if (entry.uncompressedSize > maxBytes) {
+    throw new ZipImportError(overflowMessage);
+  }
+  const effectiveMax = Math.min(maxBytes, entry.uncompressedSize);
+  const maxCompressed =
+    entry.compressionMethod === 0
+      ? effectiveMax
+      : maxCompressedBytesFor(effectiveMax);
+  if (entry.compressedSize > maxCompressed) {
+    throw new ZipImportError(overflowMessage);
+  }
+  const dataOffset = await resolveEntryDataOffset(blob, entry, signal);
+
+  if (entry.compressionMethod === 0) {
+    if (entry.compressedSize !== entry.uncompressedSize) {
+      throw new ZipImportError(`Stored entry "${entry.path}" has mismatched sizes.`);
+    }
+    return readBlobSlice(blob, dataOffset, dataOffset + entry.compressedSize, signal);
+  }
+
+  const compressed = await readBlobSlice(
+    blob,
+    dataOffset,
+    dataOffset + entry.compressedSize,
+    signal,
+  );
+  const chunks = inflateBounded(compressed, effectiveMax, overflowMessage, entry.path);
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  if (total !== entry.uncompressedSize) {
+    throw new ZipImportError(
+      `File "${entry.path}" decompressed size does not match archive header.`,
+    );
+  }
+  if (chunks.length === 1 && chunks[0]!.byteLength === total) {
     return chunks[0]!;
   }
-  const merged = new Uint8Array(fileBytes);
-  let offset = 0;
-  for (const piece of chunks) {
-    merged.set(piece, offset);
-    offset += piece.byteLength;
+  const merged = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) {
+    merged.set(c, pos);
+    pos += c.byteLength;
   }
   return merged;
 }
 
-function chunksToBlob(
-  normalizedPath: string,
-  chunks: Uint8Array[],
-  _fileBytes: number,
-): Blob {
-  // Wrap each completed file directly in a Blob so the browser can spill large
-  // archives out of V8 heap memory instead of retaining every Uint8Array in RAM.
-  return new Blob(chunks as BlobPart[], { type: getMimeType(normalizedPath) });
+async function readEntryAsBlob(
+  blob: Blob,
+  entry: ZipEntryMeta,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  if (entry.compressionMethod !== 0 && entry.compressionMethod !== 8) {
+    throw new ZipImportError(
+      `Unsupported compression method (${entry.compressionMethod}) for "${entry.path}".`,
+    );
+  }
+  const overflowMessage = `File "${entry.path}" exceeds the ${formatLimitSize(maxBytes)} per-file size limit.`;
+  if (entry.uncompressedSize > maxBytes) {
+    throw new ZipImportError(overflowMessage);
+  }
+  const effectiveMax = Math.min(maxBytes, entry.uncompressedSize);
+  const maxCompressed =
+    entry.compressionMethod === 0
+      ? effectiveMax
+      : maxCompressedBytesFor(effectiveMax);
+  if (entry.compressedSize > maxCompressed) {
+    throw new ZipImportError(overflowMessage);
+  }
+  const dataOffset = await resolveEntryDataOffset(blob, entry, signal);
+
+  if (entry.compressionMethod === 0) {
+    if (entry.compressedSize !== entry.uncompressedSize) {
+      throw new ZipImportError(`Stored entry "${entry.path}" has mismatched sizes.`);
+    }
+    // Zero-copy slice directly from the source File/Blob
+    return blob.slice(dataOffset, dataOffset + entry.compressedSize, getMimeType(entry.path));
+  }
+
+  const compressed = await readBlobSlice(
+    blob,
+    dataOffset,
+    dataOffset + entry.compressedSize,
+    signal,
+  );
+  const chunks = inflateBounded(compressed, effectiveMax, overflowMessage, entry.path);
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  if (total !== entry.uncompressedSize) {
+    throw new ZipImportError(
+      `File "${entry.path}" decompressed size does not match archive header.`,
+    );
+  }
+  return new Blob(chunks as BlobPart[], { type: getMimeType(entry.path) });
 }
 
-export function extractZipEntriesStreaming(
-  zipBytes: Uint8Array,
-  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
-): Map<string, Uint8Array> {
-  if (zipBytes.byteLength === 0) {
+async function readCentralDirectory(
+  blob: Blob,
+  limits: ZipSafetyLimits,
+  signal?: AbortSignal,
+): Promise<Map<string, ZipEntryMeta>> {
+  if (blob.size === 0) {
     throw new ZipImportError('The selected file is empty.');
   }
-  if (zipBytes.byteLength > limits.maxCompressedBytes) {
+  if (blob.size > limits.maxCompressedBytes) {
     throw new ZipImportError(
       `Archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} compressed size limit.`,
     );
   }
-
-  const session = createStreamingUnzipSession(limits, mergeChunksToUint8Array);
-  session.push(zipBytes, true);
-  return session.finish();
-}
-
-export async function extractZipBlobsFromStream(
-  stream: ReadableStream<Uint8Array>,
-  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
-  knownSizeBytes?: number,
-  signal?: AbortSignal,
-): Promise<Map<string, Blob>> {
-  const createAbortError = () => new DOMException('The operation was aborted.', 'AbortError');
-
-  if (signal?.aborted) {
-    void stream.cancel().catch(() => {});
-    throw createAbortError();
+  if (blob.size < EOCD_MIN_SIZE) {
+    throw new ZipImportError(
+      'Could not read zip archive. Verify it is a valid .zip file.',
+    );
   }
-  if (knownSizeBytes !== undefined) {
-    if (knownSizeBytes === 0) {
-      throw new ZipImportError('The selected file is empty.');
+
+  const tailSize = Math.min(blob.size, EOCD_MAX_SEARCH);
+  const tailStart = blob.size - tailSize;
+  const tail = await readBlobSlice(blob, tailStart, blob.size, signal);
+  const tailView = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+
+  let eocdPos = -1;
+  for (let pos = tail.byteLength - EOCD_MIN_SIZE; pos >= 0; pos--) {
+    if (tailView.getUint32(pos, true) !== 0x06054b50) continue;
+    const commentLen = tailView.getUint16(pos + 20, true);
+    if (commentLen === tail.byteLength - (pos + EOCD_MIN_SIZE)) {
+      eocdPos = pos;
+      break;
     }
-    if (knownSizeBytes > limits.maxCompressedBytes) {
+  }
+
+  if (eocdPos < 0) {
+    throw new ZipImportError(
+      'Could not read zip archive. Verify it is a valid .zip file.',
+    );
+  }
+
+  const diskNumber = tailView.getUint16(eocdPos + 4, true);
+  const cdStartDisk = tailView.getUint16(eocdPos + 6, true);
+  const diskEntries = tailView.getUint16(eocdPos + 8, true);
+  let totalEntries = tailView.getUint16(eocdPos + 10, true);
+  let cdSize = tailView.getUint32(eocdPos + 12, true);
+  let cdOffset = tailView.getUint32(eocdPos + 16, true);
+
+  const needsZip64 =
+    diskNumber === 0xffff ||
+    cdStartDisk === 0xffff ||
+    diskEntries === 0xffff ||
+    totalEntries === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff;
+
+  if (!needsZip64 && (diskNumber !== 0 || cdStartDisk !== 0)) {
+    throw new ZipImportError('Split or multi-disk zip archives are not supported.');
+  }
+
+  if (needsZip64) {
+    const eocdAbsPos = tailStart + eocdPos;
+    if (eocdAbsPos < 20) {
+      throw new ZipImportError('Zip64 archive header is missing or truncated.');
+    }
+    const locBytes =
+      eocdPos >= 20
+        ? tail.subarray(eocdPos - 20, eocdPos)
+        : await readBlobSlice(blob, eocdAbsPos - 20, eocdAbsPos, signal);
+    const locView = new DataView(
+      locBytes.buffer,
+      locBytes.byteOffset,
+      locBytes.byteLength,
+    );
+    if (locView.getUint32(0, true) !== 0x07064b50) {
+      throw new ZipImportError('Zip64 archive locator is missing or corrupted.');
+    }
+    const z64Disk = locView.getUint32(4, true);
+    const z64EocdOffset = toSafeNumber(locView.getBigUint64(8, true), 'Zip64 offset');
+    const z64TotalDisks = locView.getUint32(16, true);
+    if (z64Disk !== 0 || z64TotalDisks > 1) {
+      throw new ZipImportError('Split or multi-disk zip archives are not supported.');
+    }
+    if (z64EocdOffset + 56 > blob.size) {
+      throw new ZipImportError('Zip64 archive header is truncated.');
+    }
+    const z64Bytes = await readBlobSlice(
+      blob,
+      z64EocdOffset,
+      z64EocdOffset + 56,
+      signal,
+    );
+    const z64View = new DataView(
+      z64Bytes.buffer,
+      z64Bytes.byteOffset,
+      z64Bytes.byteLength,
+    );
+    if (z64View.getUint32(0, true) !== 0x06064b50) {
+      throw new ZipImportError('Zip64 end-of-central-directory record is corrupted.');
+    }
+    const z64DiskNum = z64View.getUint32(16, true);
+    const z64CdStartDisk = z64View.getUint32(20, true);
+    if (z64DiskNum !== 0 || z64CdStartDisk !== 0) {
+      throw new ZipImportError('Split or multi-disk zip archives are not supported.');
+    }
+    totalEntries = toSafeNumber(z64View.getBigUint64(32, true), 'entry count');
+    cdSize = toSafeNumber(z64View.getBigUint64(40, true), 'central directory size');
+    cdOffset = toSafeNumber(z64View.getBigUint64(48, true), 'central directory offset');
+  }
+
+  if (totalEntries > limits.maxEntries) {
+    throw new ZipImportError(
+      `Archive exceeds the maximum of ${limits.maxEntries} files.`,
+    );
+  }
+  if (cdSize > MAX_CENTRAL_DIRECTORY_BYTES) {
+    throw new ZipImportError('Zip central directory exceeds safety limits.');
+  }
+  if (cdOffset + cdSize > blob.size) {
+    throw new ZipImportError('Zip central directory is truncated or corrupted.');
+  }
+
+  const cdBytes = await readBlobSlice(blob, cdOffset, cdOffset + cdSize, signal);
+  const cdView = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+
+  const entries = new Map<string, ZipEntryMeta>();
+  let cursor = 0;
+  let entryCount = 0;
+  let totalExtracted = 0;
+
+  while (cursor < cdBytes.byteLength) {
+    if (cursor + 46 > cdBytes.byteLength) {
+      throw new ZipImportError('Zip central directory entry is truncated.');
+    }
+    if (cdView.getUint32(cursor, true) !== 0x02014b50) {
+      throw new ZipImportError('Zip central directory signature is corrupted.');
+    }
+
+    entryCount += 1;
+    if (entryCount > limits.maxEntries) {
       throw new ZipImportError(
-        `Archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} compressed size limit.`,
+        `Archive exceeds the maximum of ${limits.maxEntries} files.`,
       );
     }
+
+    const gpFlag = cdView.getUint16(cursor + 8, true);
+    const compressionMethod = cdView.getUint16(cursor + 10, true);
+    let compressedSize = cdView.getUint32(cursor + 20, true);
+    let uncompressedSize = cdView.getUint32(cursor + 24, true);
+    const nameLen = cdView.getUint16(cursor + 28, true);
+    const extraLen = cdView.getUint16(cursor + 30, true);
+    const commentLen = cdView.getUint16(cursor + 32, true);
+    let localHeaderOffset = cdView.getUint32(cursor + 42, true);
+
+    const recordEnd = cursor + 46 + nameLen + extraLen + commentLen;
+    if (recordEnd > cdBytes.byteLength) {
+      throw new ZipImportError('Zip central directory entry extends past directory end.');
+    }
+
+    const rawName = decoder.decode(
+      cdBytes.subarray(cursor + 46, cursor + 46 + nameLen),
+    );
+
+    if (
+      uncompressedSize === 0xffffffff ||
+      compressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff
+    ) {
+      let exPos = cursor + 46 + nameLen;
+      const exEnd = exPos + extraLen;
+      let foundZip64 = false;
+      while (exPos + 4 <= exEnd) {
+        const headerId = cdView.getUint16(exPos, true);
+        const dataSize = cdView.getUint16(exPos + 2, true);
+        exPos += 4;
+        if (exPos + dataSize > exEnd) break;
+        if (headerId === 0x0001) {
+          foundZip64 = true;
+          let fieldPos = exPos;
+          const fieldEnd = exPos + dataSize;
+          if (uncompressedSize === 0xffffffff) {
+            if (fieldPos + 8 > fieldEnd) {
+              throw new ZipImportError('Truncated Zip64 uncompressed size field.');
+            }
+            uncompressedSize = toSafeNumber(
+              cdView.getBigUint64(fieldPos, true),
+              'uncompressed size',
+            );
+            fieldPos += 8;
+          }
+          if (compressedSize === 0xffffffff) {
+            if (fieldPos + 8 > fieldEnd) {
+              throw new ZipImportError('Truncated Zip64 compressed size field.');
+            }
+            compressedSize = toSafeNumber(
+              cdView.getBigUint64(fieldPos, true),
+              'compressed size',
+            );
+            fieldPos += 8;
+          }
+          if (localHeaderOffset === 0xffffffff) {
+            if (fieldPos + 8 > fieldEnd) {
+              throw new ZipImportError('Truncated Zip64 local header offset field.');
+            }
+            localHeaderOffset = toSafeNumber(
+              cdView.getBigUint64(fieldPos, true),
+              'local header offset',
+            );
+          }
+          break;
+        }
+        exPos += dataSize;
+      }
+      if (!foundZip64) {
+        throw new ZipImportError('Archive entry is missing required Zip64 metadata.');
+      }
+    }
+
+    cursor = recordEnd;
+
+    const normalized = normalizeZipPath(rawName);
+    const isIgnored = /[\\/]$/.test(rawName) || isIgnoredSystemEntry(normalized);
+
+    const maxSingleCompressed =
+      compressionMethod === 0
+        ? limits.maxSingleFileBytes
+        : maxCompressedBytesFor(limits.maxSingleFileBytes);
+    if (
+      uncompressedSize > limits.maxSingleFileBytes ||
+      compressedSize > maxSingleCompressed
+    ) {
+      throw new ZipImportError(
+        `File "${normalized}" exceeds the ${formatLimitSize(limits.maxSingleFileBytes)} per-file size limit.`,
+      );
+    }
+
+    totalExtracted += uncompressedSize;
+    if (totalExtracted > limits.maxExtractedBytes) {
+      throw new ZipImportError(
+        `Uncompressed archive size exceeds the ${formatLimitSize(limits.maxExtractedBytes)} safety limit.`,
+      );
+    }
+
+    if (isIgnored) {
+      continue;
+    }
+
+    if ((gpFlag & 0x0001) !== 0 || compressionMethod === 99) {
+      throw new ZipImportError(
+        'Encrypted or password-protected zip archives are not supported.',
+      );
+    }
+
+    if (entries.has(normalized)) {
+      throw new ZipImportError(`Archive contains duplicate entry "${normalized}".`);
+    }
+
+    entries.set(normalized, {
+      path: normalized,
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
   }
 
-  const session = createStreamingUnzipSession(limits, chunksToBlob);
-  const reader = stream.getReader();
-  let totalCompressed = 0;
-  let cancelled = false;
-
-  const cancelReaderOnce = () => {
-    if (cancelled) return;
-    cancelled = true;
-    // Fire-and-forget so a stalled stream cancel() cannot hang error/abort propagation.
-    void reader.cancel().catch(() => {});
-  };
-
-  let abortReject: ((err: DOMException) => void) | null = null;
-  const onAbort = () => {
-    abortReject?.(createAbortError());
-    cancelReaderOnce();
-  };
-  const abortPromise = signal
-    ? new Promise<never>((_resolve, reject) => {
-        abortReject = reject;
-        if (signal.aborted) {
-          onAbort();
-        } else {
-          signal.addEventListener('abort', onAbort, { once: true });
-        }
-      })
-    : null;
-
-  try {
-    while (true) {
-      if (signal?.aborted) {
-        throw createAbortError();
-      }
-      const { done, value } = abortPromise
-        ? await Promise.race([reader.read(), abortPromise])
-        : await reader.read();
-      if (signal?.aborted) {
-        throw createAbortError();
-      }
-      if (done) {
-        if (totalCompressed === 0) {
-          throw new ZipImportError('The selected file is empty.');
-        }
-        session.push(new Uint8Array(0), true);
-        break;
-      }
-      if (!value || value.byteLength === 0) continue;
-      totalCompressed += value.byteLength;
-      if (totalCompressed > limits.maxCompressedBytes) {
-        cancelReaderOnce();
-        throw new ZipImportError(
-          `Archive exceeds the ${formatLimitSize(limits.maxCompressedBytes)} compressed size limit.`,
-        );
-      }
-      session.push(value, false);
-    }
-  } catch (err) {
-    cancelReaderOnce();
-    throw err;
-  } finally {
-    signal?.removeEventListener('abort', onAbort);
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore if stream implementation already released or errored the lock.
-    }
+  if (entries.size === 0) {
+    throw new ZipImportError('Archive contains no readable files.');
   }
 
-  return session.finish();
+  return entries;
 }
 
-function buildCrateFromEntries<T>(
-  entries: Map<string, T>,
+function buildCrateFromIndexedEntries(
+  blob: Blob,
+  entries: Map<string, ZipEntryMeta>,
   manifestPath: string,
   manifestBytes: Uint8Array,
   fallbackName: string,
   limits: ZipSafetyLimits,
-  getByteLength: (value: T) => number,
-): {
-  manifest: CrateManifest;
-  files: Map<string, T>;
-  totalBytes: number;
-  report: ImportReport;
-} {
+): ParsedZipCrate {
   const manifestDir = manifestPath.includes('/')
     ? manifestPath.slice(0, manifestPath.lastIndexOf('/'))
     : '';
 
-  // Build case-insensitive lookup index to detect ambiguous collisions
   const lowerIndex = new Map<string, string[]>();
   for (const key of entries.keys()) {
-    const lower = key.toLowerCase();
+    const lower = key.normalize('NFC').toLowerCase();
     const list = lowerIndex.get(lower);
     if (list) {
       list.push(key);
@@ -638,7 +849,7 @@ function buildCrateFromEntries<T>(
 
   const lookupEntry = (
     rawRef: string,
-  ): { resolvedKey: string; value: T } | { error: string } => {
+  ): { resolvedKey: string; value: ZipEntryMeta } | { error: string } => {
     let target: string;
     try {
       target = resolveRelativePath(manifestDir, rawRef);
@@ -653,7 +864,7 @@ function buildCrateFromEntries<T>(
       return { resolvedKey: target, value: exact };
     }
 
-    const matches = lowerIndex.get(target.toLowerCase()) ?? [];
+    const matches = lowerIndex.get(target.normalize('NFC').toLowerCase()) ?? [];
     if (matches.length === 1) {
       const matchedKey = matches[0]!;
       return { resolvedKey: matchedKey, value: entries.get(matchedKey)! };
@@ -732,16 +943,21 @@ function buildCrateFromEntries<T>(
     throw new ZipImportError(`Manifest "${manifestPath}" lists zero tracks.`);
   }
   if (rawTracks.length > limits.maxEntries) {
-    throw new ZipImportError(`Manifest exceeds the maximum of ${limits.maxEntries} tracks.`);
+    throw new ZipImportError(
+      `Manifest exceeds the maximum of ${limits.maxEntries} tracks.`,
+    );
   }
 
-  const retainedFiles = new Map<string, T>();
+  const retainedEntries = new Map<string, ZipEntryMeta>();
   let totalBytes = 0;
 
-  const retainFile = (key: string, value: T) => {
-    if (!retainedFiles.has(key)) {
-      retainedFiles.set(key, value);
-      totalBytes += getByteLength(value);
+  const isSupportedMethod = (entry: ZipEntryMeta) =>
+    entry.compressionMethod === 0 || entry.compressionMethod === 8;
+
+  const retainEntry = (key: string, value: ZipEntryMeta) => {
+    if (!retainedEntries.has(key)) {
+      retainedEntries.set(key, value);
+      totalBytes += value.uncompressedSize;
     }
   };
 
@@ -752,9 +968,13 @@ function buildCrateFromEntries<T>(
       warnings.push(`Crate cover skipped: ${coverLookup.error}`);
     } else if (!IMAGE_EXTENSIONS.has(getExtension(coverLookup.resolvedKey))) {
       warnings.push(`Crate cover "${rawCover}" is not a supported image format.`);
+    } else if (!isSupportedMethod(coverLookup.value)) {
+      warnings.push(
+        `Crate cover "${rawCover}" uses an unsupported zip compression method.`,
+      );
     } else {
       resolvedCrateCover = coverLookup.resolvedKey;
-      retainFile(coverLookup.resolvedKey, coverLookup.value);
+      retainEntry(coverLookup.resolvedKey, coverLookup.value);
     }
   }
 
@@ -775,7 +995,9 @@ function buildCrateFromEntries<T>(
     const rawFile = typeof rec.file === 'string' ? rec.file.trim() : '';
     const title = typeof rec.title === 'string' ? rec.title.trim() : '';
     const artist = typeof rec.artist === 'string' ? rec.artist.trim() : '';
-    const label = title ? `${artist ? `${artist} - ` : ''}${title}` : rawFile || `Track #${i + 1}`;
+    const label = title
+      ? `${artist ? `${artist} - ` : ''}${title}`
+      : rawFile || `Track #${i + 1}`;
 
     if (!rawFile || !title || !artist) {
       skippedTracks.push({
@@ -803,7 +1025,15 @@ function buildCrateFromEntries<T>(
       continue;
     }
 
-    if (getByteLength(audioLookup.value) === 0) {
+    if (!isSupportedMethod(audioLookup.value)) {
+      skippedTracks.push({
+        label,
+        reason: `Audio file "${rawFile}" uses an unsupported zip compression method (${audioLookup.value.compressionMethod}).`,
+      });
+      continue;
+    }
+
+    if (audioLookup.value.uncompressedSize === 0) {
       skippedTracks.push({
         label,
         reason: `Audio file "${rawFile}" is 0 bytes.`,
@@ -811,7 +1041,6 @@ function buildCrateFromEntries<T>(
       continue;
     }
 
-    // Generate stable unique track ID
     const baseId =
       typeof rec.id === 'string' && rec.id.trim()
         ? rec.id.trim()
@@ -848,20 +1077,27 @@ function buildCrateFromEntries<T>(
         warnings.push(`Cover skipped for "${title}": ${coverLookup.error}`);
       } else if (!IMAGE_EXTENSIONS.has(getExtension(coverLookup.resolvedKey))) {
         warnings.push(`Cover for "${title}" is not a supported image format.`);
+      } else if (!isSupportedMethod(coverLookup.value)) {
+        warnings.push(
+          `Cover for "${title}" uses an unsupported zip compression method.`,
+        );
       } else {
         resolvedTrackCover = coverLookup.resolvedKey;
-        retainFile(coverLookup.resolvedKey, coverLookup.value);
+        retainEntry(coverLookup.resolvedKey, coverLookup.value);
       }
     }
 
-    retainFile(audioLookup.resolvedKey, audioLookup.value);
+    retainEntry(audioLookup.resolvedKey, audioLookup.value);
 
     validTracks.push({
       id: uniqueId,
       file: audioLookup.resolvedKey,
       title,
       artist,
-      album: typeof rec.album === 'string' && rec.album.trim() ? rec.album.trim() : undefined,
+      album:
+        typeof rec.album === 'string' && rec.album.trim()
+          ? rec.album.trim()
+          : undefined,
       year,
       tags: cleanStringArray(rec.tags),
       aliases: cleanStringArray(rec.aliases),
@@ -870,7 +1106,6 @@ function buildCrateFromEntries<T>(
     });
   }
 
-  // Drop references to unreferenced entries so they can be GC'd promptly.
   entries.clear();
 
   if (validTracks.length === 0) {
@@ -889,9 +1124,18 @@ function buildCrateFromEntries<T>(
     tracks: validTracks,
   };
 
+  const maxSingleFileBytes = limits.maxSingleFileBytes;
+  const source: CrateSource = {
+    async readBlob(path: string): Promise<Blob | null> {
+      const entry = retainedEntries.get(path);
+      if (!entry) return null;
+      return readEntryAsBlob(blob, entry, maxSingleFileBytes);
+    },
+  };
+
   return {
     manifest,
-    files: retainedFiles,
+    source,
     totalBytes,
     report: {
       importedCount: validTracks.length,
@@ -901,75 +1145,93 @@ function buildCrateFromEntries<T>(
   };
 }
 
-export function parseZipEntries(
-  entries: Map<string, Uint8Array>,
+export async function openZipCrate(
+  blob: Blob,
   fallbackName = 'Untitled crate',
   limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
-): RawParsedZipCrate {
+  signal?: AbortSignal,
+): Promise<ParsedZipCrate> {
+  const entries = await readCentralDirectory(blob, limits, signal);
   const manifestPath = findManifestPath(entries);
-  const manifestBytes = entries.get(manifestPath)!;
-  return buildCrateFromEntries(
+  const manifestEntry = entries.get(manifestPath)!;
+  const maxManifestBytes = limits.maxManifestBytes ?? DEFAULT_MAX_MANIFEST_BYTES;
+  const overflowMessage = `The crate manifest exceeds the ${formatLimitSize(maxManifestBytes)} limit.`;
+
+  if (manifestEntry.uncompressedSize > maxManifestBytes) {
+    entries.clear();
+    throw new ZipImportError(overflowMessage);
+  }
+
+  const manifestBytes = await readEntryAsBytes(
+    blob,
+    manifestEntry,
+    maxManifestBytes,
+    overflowMessage,
+    signal,
+  );
+
+  return buildCrateFromIndexedEntries(
+    blob,
     entries,
     manifestPath,
     manifestBytes,
     fallbackName,
     limits,
-    (v) => v.byteLength,
   );
 }
 
-export function parseZipBuffer(
+export async function openZipCrateFromBytes(
   zipBytes: Uint8Array,
   fallbackName = 'Untitled crate',
   limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
-): RawParsedZipCrate {
-  const entries = extractZipEntriesStreaming(zipBytes, limits);
-  return parseZipEntries(entries, fallbackName, limits);
-}
-
-async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
-  if (typeof blob.arrayBuffer === 'function') {
-    return new Uint8Array(await blob.arrayBuffer());
-  }
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (reader.result instanceof ArrayBuffer) {
-        resolve(new Uint8Array(reader.result));
-      } else {
-        reject(new ZipImportError('Could not read manifest from archive.'));
-      }
-    };
-    reader.onerror = () =>
-      reject(reader.error ?? new ZipImportError('Could not read manifest from archive.'));
-    reader.readAsArrayBuffer(blob);
-  });
-}
-
-export async function parseZipStream(
-  stream: ReadableStream<Uint8Array>,
-  fallbackName = 'Untitled crate',
-  limits: ZipSafetyLimits = DEFAULT_ZIP_LIMITS,
-  knownSizeBytes?: number,
   signal?: AbortSignal,
 ): Promise<ParsedZipCrate> {
-  const entries = await extractZipBlobsFromStream(stream, limits, knownSizeBytes, signal);
-  const manifestPath = findManifestPath(entries);
-  const manifestBlob = entries.get(manifestPath)!;
-  const maxManifestBytes = limits.maxManifestBytes ?? DEFAULT_MAX_MANIFEST_BYTES;
-  if (manifestBlob.size > maxManifestBytes) {
-    entries.clear();
-    throw new ZipImportError(
-      `The crate manifest exceeds the ${formatLimitSize(maxManifestBytes)} limit.`,
-    );
+  const blob = new Blob([zipBytes as BlobPart], { type: 'application/zip' });
+  return openZipCrate(blob, fallbackName, limits, signal);
+}
+
+function fnv1a32(input: string, seed: number): number {
+  let hash = seed >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
   }
-  const manifestBytes = await readBlobBytes(manifestBlob);
-  return buildCrateFromEntries(
-    entries,
-    manifestPath,
-    manifestBytes,
-    fallbackName,
-    limits,
-    (b) => b.size,
-  );
+  return hash >>> 0;
+}
+
+/**
+ * Deterministic 64-bit crate fingerprint (synchronous, works without crypto.subtle).
+ * Re-dropping the same crate in a future session restores local stats and shuffle bags.
+ */
+export function computeCrateId(manifest: CrateManifest): string {
+  const trackSigs = manifest.tracks
+    .map(
+      (t) =>
+        `${t.file.trim().toLowerCase()}\0${t.title.trim().toLowerCase()}\0${t.artist.trim().toLowerCase()}`,
+    )
+    .sort();
+  const payload = `${manifest.name.trim().toLowerCase()}\n${trackSigs.join('\n')}`;
+  const hi = fnv1a32(payload, 0x811c9dc5).toString(16).padStart(8, '0');
+  const lo = fnv1a32(`cuecrate:${payload}`, 0x9e3779b9).toString(16).padStart(8, '0');
+  return `crate-${hi}${lo}`;
+}
+
+/**
+ * Deterministic fingerprint of the crate's track ID -> (file, title, artist) mapping.
+ * Allows preserving crate-level stats if track IDs are reassigned while rejecting stale
+ * persisted rounds and shuffle bags that would point at the wrong song.
+ */
+export function computeTrackMapHash(
+  tracks: readonly Pick<TrackItem, 'id' | 'file' | 'title' | 'artist'>[],
+): string {
+  const entries = tracks
+    .map(
+      (t) =>
+        `${t.id}\0${t.file.trim().toLowerCase()}\0${t.title.trim().toLowerCase()}\0${t.artist.trim().toLowerCase()}`,
+    )
+    .sort();
+  const payload = entries.join('\n');
+  const hi = fnv1a32(payload, 0x811c9dc5).toString(16).padStart(8, '0');
+  const lo = fnv1a32(`trackmap:${payload}`, 0x9e3779b9).toString(16).padStart(8, '0');
+  return `${hi}${lo}`;
 }

@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Search, X } from 'lucide-react';
+import { Check, Search, X } from 'lucide-react';
 import type { TrackItem } from '../types/crate';
 import { searchTracks } from '../lib/search';
 
@@ -35,8 +35,9 @@ export function TrackCombobox({
   );
 
   useEffect(() => {
-    setActiveIndex(0);
-  }, [query]);
+    const firstSelectableIndex = matches.findIndex((m) => !m.alreadyGuessed);
+    setActiveIndex(firstSelectableIndex >= 0 ? firstSelectableIndex : 0);
+  }, [query, matches]);
 
   // Keep keyboard navigation inside the popup without scrolling the page.
   useLayoutEffect(() => {
@@ -93,23 +94,44 @@ export function TrackCombobox({
       return;
     }
 
-    const firstSelectable = matches.find((m) => !m.alreadyGuessed);
-    if (query.trim() && firstSelectable) {
-      onSubmitGuess(firstSelectable.track);
+    const activeMatch = matches[activeIndex];
+    const targetMatch =
+      activeMatch && !activeMatch.alreadyGuessed
+        ? activeMatch
+        : matches.find((m) => !m.alreadyGuessed);
+    if (query.trim() && targetMatch) {
+      onSubmitGuess(targetMatch.track);
       setSelectedTrack(null);
       setQuery('');
       setIsOpen(false);
     }
   };
 
+  const findNextNavIndex = (fromIndex: number, delta: 1 | -1): number => {
+    if (matches.length === 0) return 0;
+    const hasSelectable = matches.some((m) => !m.alreadyGuessed);
+    let next = (fromIndex + delta + matches.length) % matches.length;
+    if (!hasSelectable) return next;
+    for (let step = 0; step < matches.length; step++) {
+      if (!matches[next]?.alreadyGuessed) return next;
+      next = (next + delta + matches.length) % matches.length;
+    }
+    return next;
+  };
+
   const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      return;
+    }
+
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       if (!isOpen) {
         setIsOpen(true);
-        setActiveIndex(0);
+        const firstSelectable = matches.findIndex((m) => !m.alreadyGuessed);
+        setActiveIndex(firstSelectable >= 0 ? firstSelectable : 0);
       } else if (matches.length > 0) {
-        setActiveIndex((prev) => (prev + 1) % matches.length);
+        setActiveIndex((prev) => findNextNavIndex(prev, 1));
       }
       return;
     }
@@ -118,9 +140,9 @@ export function TrackCombobox({
       event.preventDefault();
       if (!isOpen) {
         setIsOpen(true);
-        setActiveIndex(Math.max(0, matches.length - 1));
+        setActiveIndex(findNextNavIndex(0, -1));
       } else if (matches.length > 0) {
-        setActiveIndex((prev) => (prev - 1 + matches.length) % matches.length);
+        setActiveIndex((prev) => findNextNavIndex(prev, -1));
       }
       return;
     }
@@ -149,9 +171,12 @@ export function TrackCombobox({
       ? `${listboxId}-opt-${matches[activeIndex]!.track.id}`
       : undefined;
 
+  const isLockedSelection =
+    selectedTrack !== null && !guessedTrackIds.has(selectedTrack.id);
+
   const canSubmit =
     !disabled &&
-    ((selectedTrack !== null && !guessedTrackIds.has(selectedTrack.id)) ||
+    (isLockedSelection ||
       (query.trim().length > 0 && matches.some((m) => !m.alreadyGuessed)));
 
   return (
@@ -161,10 +186,17 @@ export function TrackCombobox({
           Search for a track or artist
         </label>
         <div className="relative flex items-center">
-          <Search
-            className="pointer-events-none absolute left-3.5 h-4 w-4 text-[var(--vinyl-ink-muted)]"
-            aria-hidden="true"
-          />
+          {isLockedSelection ? (
+            <Check
+              className="pointer-events-none absolute left-3.5 h-4 w-4 text-[var(--press-jade)]"
+              aria-hidden="true"
+            />
+          ) : (
+            <Search
+              className="pointer-events-none absolute left-3.5 h-4 w-4 text-[var(--vinyl-ink-muted)]"
+              aria-hidden="true"
+            />
+          )}
           <input
             ref={inputRef}
             id={`${listboxId}-input`}
@@ -175,9 +207,11 @@ export function TrackCombobox({
             aria-autocomplete="list"
             aria-activedescendant={activeOptionId}
             autoComplete="off"
+            spellCheck={false}
+            data-locked={isLockedSelection || undefined}
             disabled={disabled}
             value={query}
-            placeholder="Search track or artist (press /)"
+            placeholder="Search track or artist"
             onFocus={() => setIsOpen(true)}
             onClick={() => setIsOpen(true)}
             onBlur={() => setIsOpen(false)}
@@ -187,18 +221,33 @@ export function TrackCombobox({
               setIsOpen(true);
             }}
             onKeyDown={handleKeyDown}
-            className="w-full rounded-md border border-[var(--sleeve-rule-strong)] bg-white py-2.5 pl-10 pr-9 text-base text-[var(--vinyl-ink)] placeholder:text-[var(--vinyl-ink-muted)] focus:border-[var(--obi-cobalt)] disabled:cursor-not-allowed disabled:opacity-50"
+            className={[
+              'w-full rounded-md border bg-[var(--surface-elevated)] py-2.5 pl-10 pr-10 text-base text-[var(--vinyl-ink)] placeholder:text-[var(--vinyl-ink-muted)] focus:border-[var(--border-ink)] disabled:cursor-not-allowed disabled:opacity-50',
+              isLockedSelection
+                ? 'border-[var(--press-jade)]'
+                : 'border-[var(--sleeve-rule-strong)]',
+            ].join(' ')}
           />
+          {!query && !disabled && (
+            <kbd
+              aria-hidden="true"
+              className="pointer-events-none absolute right-3 hidden rounded border border-[var(--sleeve-rule)] bg-[var(--sleeve-inset)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--vinyl-ink-muted)] sm:inline-flex"
+            >
+              /
+            </kbd>
+          )}
           {query && !disabled && (
             <button
               type="button"
               aria-label="Clear search"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
                 setQuery('');
                 setSelectedTrack(null);
+                setIsOpen(true);
                 inputRef.current?.focus();
               }}
-              className="absolute right-2.5 rounded p-1 text-[var(--vinyl-ink-muted)] hover:text-[var(--vinyl-ink)]"
+              className="absolute right-1.5 rounded p-2 text-[var(--vinyl-ink-muted)] hover:text-[var(--vinyl-ink)]"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -213,30 +262,39 @@ export function TrackCombobox({
             onMouseDown={(event) => event.preventDefault()}
             role="listbox"
             aria-label="Matching tracks"
-            className="absolute bottom-full z-30 mb-1 max-h-64 w-full overflow-y-auto rounded-md border border-[var(--sleeve-rule-strong)] bg-white py-1 shadow-lg"
+            className="absolute bottom-full z-30 mb-1 max-h-64 w-full overflow-y-auto rounded-md border border-[var(--border-ink)] bg-[var(--surface-elevated)] py-1 shadow-md"
           >
             {matches.length === 0 ? (
               <li className="px-3.5 py-2.5 text-sm text-[var(--vinyl-ink-muted)]">
-                No matching tracks in this crate.
+                No matching tracks.
               </li>
             ) : (
               matches.map((match, index) => {
                 const isActive = index === activeIndex;
+                const isSelected = selectedTrack?.id === match.track.id;
                 return (
                   <li
                     key={match.track.id}
                     id={`${listboxId}-opt-${match.track.id}`}
                     role="option"
-                    aria-selected={selectedTrack?.id === match.track.id}
+                    aria-selected={isActive || isSelected}
                     aria-disabled={match.alreadyGuessed}
-                    onMouseMove={() => setActiveIndex(index)}
+                    onMouseMove={() => {
+                      if (!match.alreadyGuessed) setActiveIndex(index);
+                    }}
                     onClick={() => selectCandidate(match.track)}
                     className={[
                       'flex items-center justify-between gap-3 px-3.5 py-2 text-sm',
-                      match.alreadyGuessed ? 'cursor-not-allowed' : 'cursor-pointer',
+                      match.alreadyGuessed
+                        ? 'cursor-not-allowed opacity-55'
+                        : 'cursor-pointer',
                       isActive
-                        ? 'bg-[rgba(30,74,217,0.1)] text-[var(--vinyl-ink)] inset-ring-2 inset-ring-[var(--obi-cobalt)]'
-                        : match.alreadyGuessed ? 'bg-[var(--sleeve-paper)]' : '',
+                        ? match.alreadyGuessed
+                          ? 'bg-[var(--sleeve-paper)] inset-ring-1 inset-ring-[var(--sleeve-rule-strong)]'
+                          : 'bg-[var(--obi-wash)] text-[var(--vinyl-ink)] inset-ring-2 inset-ring-[var(--border-ink)]'
+                        : match.alreadyGuessed
+                          ? 'bg-[var(--sleeve-paper)]'
+                          : '',
                     ].join(' ')}
                   >
                     <div className="min-w-0">
@@ -250,11 +308,16 @@ export function TrackCombobox({
                           : ''}
                       </div>
                     </div>
-                    {match.alreadyGuessed && (
+                    {match.alreadyGuessed ? (
                       <span className="shrink-0 text-xs font-medium text-[var(--vinyl-ink-muted)]">
                         Guessed
                       </span>
-                    )}
+                    ) : isSelected ? (
+                      <Check
+                        className="h-4 w-4 shrink-0 text-[var(--press-jade)]"
+                        aria-hidden="true"
+                      />
+                    ) : null}
                   </li>
                 );
               })
@@ -263,12 +326,17 @@ export function TrackCombobox({
         )}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-2.5 sm:gap-3">
         <button
           type="button"
           onClick={onSkip}
           disabled={disabled}
-          className="rounded-md border border-[var(--sleeve-rule-strong)] bg-[var(--sleeve-inset)] px-4 py-2 text-sm font-medium text-[var(--vinyl-ink)] transition-colors hover:border-[var(--vinyl-ink)] disabled:cursor-not-allowed disabled:opacity-45"
+          className={[
+            'min-h-11 flex-1 rounded-md border px-4 py-2.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:flex-none',
+            skipIncrement === null
+              ? 'border-[var(--stylus-red)] bg-[var(--rose-wash)] font-semibold text-[var(--stylus-red)] hover:bg-[var(--stylus-red)] hover:text-[var(--btn-danger-fg)]'
+              : 'border-[var(--sleeve-rule-strong)] bg-[var(--sleeve-inset)] text-[var(--vinyl-ink)] hover:border-[var(--vinyl-ink)] hover:bg-[var(--sleeve-inset-hover)]',
+          ].join(' ')}
         >
           {skipIncrement !== null ? `Skip (+${skipIncrement}s)` : 'Give up'}
         </button>
@@ -276,7 +344,7 @@ export function TrackCombobox({
         <button
           type="submit"
           disabled={!canSubmit}
-          className="rounded-md bg-[var(--obi-cobalt)] px-5 py-2 text-sm font-semibold text-white transition-colors hover:bg-[var(--obi-cobalt-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+          className="riso-btn-primary min-h-11 flex-1 rounded-md px-5 py-2.5 text-sm font-bold transition-all disabled:cursor-not-allowed disabled:opacity-45 sm:flex-none"
         >
           Guess track
         </button>

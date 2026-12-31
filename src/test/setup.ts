@@ -1,5 +1,4 @@
 import '@testing-library/jest-dom/vitest';
-import 'fake-indexeddb/auto';
 
 // jsdom omits native dialog and scrolling methods.
 HTMLDialogElement.prototype.showModal ??= function () { this.open = true; };

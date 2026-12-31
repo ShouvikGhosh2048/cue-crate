@@ -1,14 +1,110 @@
-import type { TrackItem } from '../types/crate';
+import type { TagFilterGroups, TrackItem } from '../types/crate';
 
-export function filterTracksByTags(
-  tracks: TrackItem[],
-  selectedTags: readonly string[],
-): TrackItem[] {
-  if (selectedTags.length === 0) return tracks;
-  const normalizedSelected = new Set(selectedTags.map((t) => t.trim().toLowerCase()));
-  return tracks.filter((track) =>
-    track.tags.some((tag) => normalizedSelected.has(tag.trim().toLowerCase())),
+export function normalizeTagGroups(
+  tagGroups: readonly (readonly string[])[],
+): TagFilterGroups {
+  const result: TagFilterGroups = [];
+  for (const group of tagGroups) {
+    const seen = new Set<string>();
+    const cleaned: string[] = [];
+    for (const raw of group) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        cleaned.push(trimmed);
+      }
+    }
+    if (cleaned.length > 0) {
+      result.push(cleaned);
+    }
+  }
+  return result;
+}
+
+export function canonicalTagGroupsSignature(
+  tagGroups: readonly (readonly string[])[],
+): string {
+  const canonicalGroups: string[][] = [];
+  const seenGroupKeys = new Set<string>();
+
+  for (const group of tagGroups) {
+    const seen = new Set<string>();
+    const lowered: string[] = [];
+    for (const raw of group) {
+      const key = raw.trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      lowered.push(key);
+    }
+    if (lowered.length === 0) continue;
+    lowered.sort();
+    const groupKey = JSON.stringify(lowered);
+    if (!seenGroupKeys.has(groupKey)) {
+      seenGroupKeys.add(groupKey);
+      canonicalGroups.push(lowered);
+    }
+  }
+
+  if (canonicalGroups.length === 0) {
+    return '[]';
+  }
+
+  canonicalGroups.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  return JSON.stringify(canonicalGroups);
+}
+
+export function tagGroupsEqual(
+  a: readonly (readonly string[])[],
+  b: readonly (readonly string[])[],
+): boolean {
+  return canonicalTagGroupsSignature(a) === canonicalTagGroupsSignature(b);
+}
+
+export function pruneTagGroups(
+  tagGroups: readonly (readonly string[])[],
+  validTagLowerSet: ReadonlySet<string>,
+): TagFilterGroups {
+  return normalizeTagGroups(
+    tagGroups.map((group) =>
+      group.filter((t) => validTagLowerSet.has(t.trim().toLowerCase())),
+    ),
   );
+}
+
+/**
+ * Conjunctive Normal Form (AND of OR-groups):
+ * A track matches when it contains at least one tag from EVERY non-empty group.
+ * Example: [["anime opening"], ["naruto", "dbz"]] => (anime opening) AND (naruto OR dbz).
+ */
+export function filterTracksByTagGroups(
+  tracks: TrackItem[],
+  tagGroups: readonly (readonly string[])[],
+): TrackItem[] {
+  const groupSets: Array<Set<string>> = [];
+  for (const group of tagGroups) {
+    const set = new Set<string>();
+    for (const raw of group) {
+      const key = raw.trim().toLowerCase();
+      if (key) set.add(key);
+    }
+    if (set.size > 0) {
+      groupSets.push(set);
+    }
+  }
+
+  if (groupSets.length === 0) return tracks;
+
+  return tracks.filter((track) => {
+    const trackTagSet = new Set(track.tags.map((t) => t.trim().toLowerCase()));
+    return groupSets.every((groupSet) => {
+      for (const requiredTag of groupSet) {
+        if (trackTagSet.has(requiredTag)) return true;
+      }
+      return false;
+    });
+  });
 }
 
 export function collectCrateTags(tracks: TrackItem[]): Array<{ tag: string; count: number }> {

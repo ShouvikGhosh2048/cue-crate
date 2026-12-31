@@ -1,13 +1,13 @@
 # CueCrate
 
-Bring your own `.zip` crate of music tracks and play a Heardle-style guessing game completely in the browser—no server, no uploads, and zero backend storage.
+Bring your own `.zip` crate of music tracks and play a Heardle-style guessing game completely in the browser—no server, no uploads, and no audio files saved to browser storage.
 
 ## Features
 
-- **100% client-side:** Audio files and metadata are extracted in a Web Worker using `fflate` and stored locally in IndexedDB.
-- **Load from local `.zip` or URL:** Drop a `.zip` archive into **Load crate** or enter a direct URL that allows cross-origin downloads. The `?pack=https://...` parameter pre-fills the URL for you to confirm. The built-in **Classical Masterworks (Demo)** contains 16 public-domain and CC0 recordings. See [recording sources and licenses](./public/DEMO_CREDITS.md).
+- **100% client-side & zero hidden storage:** Audio entries are indexed lazily from the `.zip` Central Directory and read on demand via `Blob.slice()` for the current tab session only—nothing is uploaded and no audio blobs are copied into IndexedDB. Lightweight stats, filter preferences, and shuffle bags persist in `localStorage`.
+- **Homepage & self-contained AI agent prompt:** Land on a clean overview to try the built-in **Classical Masterworks (Demo)** (16 public-domain and CC0 recordings; see [recording sources and licenses](./public/DEMO_CREDITS.md)), load your own local `.zip`, or copy a self-contained prompt so any AI coding agent can build a valid CueCrate `.zip` from your local music folder.
 - **Flexible cue modes:** Play classic **Intro** (`0:00`), **Custom cue** (`cueStart` from `crate.json`), or **Random clip** (samples several positions to avoid silence when possible).
-- **Endless shuffle & tag filters:** Filter tracks by `tags` (OR semantics) with non-repeating Fisher–Yates shuffle bags, per-crate streak tracking, and right-artist feedback.
+- **Endless shuffle & AND / OR tag filters:** Combine tag groups with OR within a group and AND across groups—such as `(anime opening) AND (naruto OR dbz)`—with non-repeating Fisher–Yates shuffle bags, per-crate streak tracking, and right-artist feedback.
 - **Real waveform Cue Strip:** Sample-accurate Web Audio playback with smooth fade envelopes, real decoded waveform peaks in the unlocked window, and masked locked segments.
 
 ## Running locally
@@ -25,7 +25,7 @@ Other scripts:
 
 ## Creating a crate `.zip`
 
-Zip your audio files together with a `crate.json` manifest (at the zip root or inside a single top-level folder):
+Zip your audio files together with a `crate.json` manifest (at the zip root or inside a single top-level folder). Storing already-compressed media (`audio/*`, `covers/*`, `cover.jpg`) with `ZIP_STORED` enables instant zero-copy playback in CueCrate:
 
 ```json
 {
@@ -58,4 +58,4 @@ Zip your audio files together with a `crate.json` manifest (at the zip root or i
 - **Supported audio formats:** `.mp3`, `.wav`, `.ogg`, `.m4a`, `.aac`, `.flac`, `.webm`, `.opus`. Playback depends on the browser's audio decoders.
 - **Import limits:** 1.5 GiB compressed, 2 GiB extracted, 60 MiB per file, 8 MiB for the manifest, 5,000 archive entries (including folders), and 5,000 tracks.
 
-You can also click **Load crate → Download sample .zip** inside the app to inspect a working reference pack.
+You can click **Copy agent prompt** or **Download sample .zip** on the homepage (or inside **Load crate**) to get started quickly.

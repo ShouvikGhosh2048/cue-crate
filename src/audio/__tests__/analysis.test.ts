@@ -86,6 +86,16 @@ describe('audio analysis & cue resolution', () => {
     });
     expect(resolved.cueOffset).toBe(0);
     expect(resolved.effectiveSteps[5]).toBe(10);
+
+    // Very short recording (150ms): frozen 200ms offset must reset to 0 instead of staying silent
+    const tinyAudio = makeAudioBuffer(0.15);
+    const tinyResolved = resolveCueForTrack({
+      audio: tinyAudio,
+      cueMode: 'intro',
+      baseSteps: DEFAULT_STEP_DURATIONS,
+      frozenCueOffset: 0.2,
+    });
+    expect(tinyResolved.cueOffset).toBe(0);
   });
 
   it('extracts normalized waveform peaks of the requested bar count', () => {

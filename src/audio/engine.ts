@@ -7,11 +7,13 @@ export interface PlaybackSnapshot {
   position: number;
   /** Active snippet cap or full track duration */
   duration: number;
+  /** Audio-clock position when full-track playback last stopped or ended */
+  stoppedAt?: number | null;
 }
 
 type PlaybackListener = (snapshot: PlaybackSnapshot) => void;
 
-function blobToArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+export function blobToArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
   if (typeof blob.arrayBuffer === 'function') {
     return blob.arrayBuffer();
   }
@@ -45,6 +47,7 @@ export class CueAudioEngine {
   private playbackStartCtxTime = 0;
   private playbackOffsetInClip = 0;
   private playbackDuration = 0;
+  private lastFullStoppedAt: number | null = null;
 
   private listeners = new Set<PlaybackListener>();
 
@@ -63,6 +66,7 @@ export class CueAudioEngine {
         mode: 'idle',
         position: 0,
         duration: this.playbackDuration,
+        stoppedAt: this.lastFullStoppedAt,
       };
     }
 
@@ -73,6 +77,7 @@ export class CueAudioEngine {
       mode: this.mode,
       position,
       duration: this.playbackDuration,
+      stoppedAt: this.lastFullStoppedAt,
     };
   }
 
@@ -106,18 +111,23 @@ export class CueAudioEngine {
     return ctx;
   }
 
-  async decodeTrack(trackKey: string, blob: Blob): Promise<AudioBuffer | null> {
-    this.stop();
+  async decodeTrack(
+    trackKey: string,
+    source: Blob | ArrayBuffer,
+  ): Promise<AudioBuffer | null> {
     if (this.activeTrackKey === trackKey && this.activeBuffer) {
+      this.stop();
       return this.activeBuffer;
     }
+    this.stop({ clearStoppedAt: true });
 
     const token = ++this.decodeToken;
     this.activeBuffer = null;
     this.activeTrackKey = null;
 
     const ctx = this.ensureContext();
-    const arrayBuffer = await blobToArrayBuffer(blob);
+    const arrayBuffer =
+      source instanceof ArrayBuffer ? source : await blobToArrayBuffer(source);
 
     // Bail out if a newer track decode started while reading bytes
     if (token !== this.decodeToken) {
@@ -138,12 +148,19 @@ export class CueAudioEngine {
 
   releaseActiveTrack(): void {
     this.decodeToken += 1;
-    this.stop();
+    this.stop({ clearStoppedAt: true });
     this.activeBuffer = null;
     this.activeTrackKey = null;
   }
 
-  stop(): void {
+  stop(options?: { clearStoppedAt?: boolean }): void {
+    // Capture audio-clock position before tearing down activeSource (accurate even in hidden tabs)
+    if (options?.clearStoppedAt) {
+      this.lastFullStoppedAt = null;
+    } else if (this.mode === 'full' && this.activeSource) {
+      this.lastFullStoppedAt = this.getSnapshot().position;
+    }
+
     // Also cancel playback waiting for a suspended AudioContext to resume.
     this.playToken += 1;
     if (this.rafId !== null) {
@@ -253,6 +270,7 @@ export class CueAudioEngine {
     this.activeSource = source;
     this.activeGain = gain;
     this.mode = 'full';
+    this.lastFullStoppedAt = null;
     this.playbackStartCtxTime = now;
     this.playbackOffsetInClip = safeStart;
     this.playbackDuration = buffer.duration;

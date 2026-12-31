@@ -5,6 +5,7 @@ import {
   type GuessEntry,
   type RoundState,
   type StepDurations,
+  type TagFilterGroups,
   type TrackItem,
 } from '../types/crate';
 import { normalizeArtist } from '../lib/search';
@@ -12,14 +13,16 @@ import { normalizeArtist } from '../lib/search';
 export function createRound(params: {
   crateId: string;
   revisionId: string;
+  trackMapHash?: string;
   trackId: string;
   cueMode: CueMode;
   stepDurations: StepDurations;
-  activeTags: string[];
+  activeTagGroups: TagFilterGroups;
 }): RoundState {
   return {
     crateId: params.crateId,
     revisionId: params.revisionId,
+    ...(params.trackMapHash ? { trackMapHash: params.trackMapHash } : {}),
     trackId: params.trackId,
     cueMode: params.cueMode,
     cueOffset: null,
@@ -29,7 +32,7 @@ export function createRound(params: {
     guesses: [],
     status: 'playing',
     statsRecorded: false,
-    activeTags: [...params.activeTags],
+    activeTagGroups: params.activeTagGroups.map((g) => [...g]),
   };
 }
 
@@ -43,8 +46,8 @@ export function applyDecodedCue(
 ): RoundState {
   return {
     ...round,
-    // Freeze cueOffset once set for the round
-    cueOffset: round.cueOffset !== null ? round.cueOffset : cue.cueOffset,
+    // Store the validated offset returned by resolveCueForTrack (which preserves valid frozen offsets)
+    cueOffset: cue.cueOffset,
     cueWarning: cue.cueWarning,
     effectiveSteps: cue.effectiveSteps,
   };

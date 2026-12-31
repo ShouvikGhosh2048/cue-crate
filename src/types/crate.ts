@@ -5,6 +5,9 @@ export const MAX_GUESSES = 6;
 
 export type CueMode = 'intro' | 'custom' | 'random';
 
+export type TagFilterGroup = string[];
+export type TagFilterGroups = TagFilterGroup[];
+
 export interface TrackItem {
   id: string;
   file: string;
@@ -47,15 +50,19 @@ export function createEmptyStats(): CrateStats {
   };
 }
 
-export interface StoredCrate {
+export interface CrateSource {
+  readBlob(path: string): Promise<Blob | null>;
+}
+
+export interface LoadedCrate {
   id: string;
-  activeRevisionId: string;
+  revisionId: string;
   isBuiltIn?: boolean;
-  sourceUrl?: string;
-  importedAt: number;
+  loadedAt: number;
   sizeBytes: number;
   manifest: CrateManifest;
   stats: CrateStats;
+  source: CrateSource;
 }
 
 export interface SkippedTrackNotice {
@@ -71,7 +78,7 @@ export interface ImportReport {
 
 export interface ParsedZipCrate {
   manifest: CrateManifest;
-  files: Map<string, Blob>;
+  source: CrateSource;
   totalBytes: number;
   report: ImportReport;
 }
@@ -96,6 +103,7 @@ export type RoundStatus = 'playing' | 'won' | 'lost';
 export interface RoundState {
   crateId: string;
   revisionId: string;
+  trackMapHash?: string;
   trackId: string;
   cueMode: CueMode;
   cueOffset: number | null;
@@ -105,7 +113,7 @@ export interface RoundState {
   guesses: GuessEntry[];
   status: RoundStatus;
   statsRecorded: boolean;
-  activeTags: string[];
+  activeTagGroups: TagFilterGroups;
 }
 
 export interface DecodedTrackMeta {

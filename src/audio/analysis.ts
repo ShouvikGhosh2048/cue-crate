@@ -113,12 +113,17 @@ export function resolveCueForTrack(params: {
   let cueOffset = 0;
   let cueWarning: string | null = null;
 
+  const maxFrozenOffset = Math.max(
+    0,
+    duration - Math.min(MIN_PLAYABLE_WINDOW, duration * 0.25),
+  );
+
   if (
     frozenCueOffset !== undefined &&
     frozenCueOffset !== null &&
     Number.isFinite(frozenCueOffset) &&
     frozenCueOffset >= 0 &&
-    frozenCueOffset < Math.max(MIN_PLAYABLE_WINDOW, duration - 0.1)
+    frozenCueOffset < maxFrozenOffset
   ) {
     cueOffset = frozenCueOffset;
   } else if (cueMode === 'intro') {
