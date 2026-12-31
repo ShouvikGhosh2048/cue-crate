@@ -1,10 +1,9 @@
 @import "tailwindcss";
 
 /* =====================================================================
-   DARK MODE (Default): Shibuya Kissaten Hi-Fi Receiver
+   DARK MODE: Shibuya Kissaten Hi-Fi Receiver
    Comfy walnut desk + brushed gunmetal faceplate + tungsten amber + teal
    ===================================================================== */
-:root,
 :root[data-theme="dark"] {
   color-scheme: dark;
   --felt-mat: #171310;
@@ -59,17 +58,13 @@
   --sleeve-rule: rgba(243, 236, 225, 0.11);
   --sleeve-rule-strong: rgba(243, 236, 225, 0.22);
 
-  /* Tab strip & top bar tokens */
-  --felt-mat-edge: #221d19;
+  /* Top bar tokens */
   --felt-mat-edge-hover: #2d2620;
   --felt-ink: #f3ece1;
   --felt-ink-muted: #a89b8c;
-  --felt-border: rgba(243, 236, 225, 0.16);
 
   /* Theme toggle & prompt drawer */
   --toggle-track: #221d19;
-  --toggle-active-bg: #f3ece1;
-  --toggle-active-fg: #1a130c;
   --drawer-bg: #120e0b;
   --drawer-border: rgba(243, 236, 225, 0.18);
   --drawer-head: #d9b67d;
@@ -110,9 +105,10 @@
 }
 
 /* =====================================================================
-   LIGHT MODE: Brushed Champagne-Silver 1970s Hi-Fi Receiver
+   LIGHT MODE (Fallback default): Brushed Champagne-Silver 1970s Hi-Fi Receiver
    Warm champagne aluminum + alabaster bays + espresso ink + dark-glass VU
    ===================================================================== */
+:root,
 :root[data-theme="light"] {
   color-scheme: light;
   --felt-mat: #dcd6cb;
@@ -162,15 +158,11 @@
   --sleeve-rule: rgba(29, 25, 21, 0.12);
   --sleeve-rule-strong: rgba(29, 25, 21, 0.24);
 
-  --felt-mat-edge: #e5e0d6;
   --felt-mat-edge-hover: #f2eee6;
   --felt-ink: #1d1915;
   --felt-ink-muted: #52493f;
-  --felt-border: rgba(29, 25, 21, 0.18);
 
   --toggle-track: #e2ddd3;
-  --toggle-active-bg: #1d1915;
-  --toggle-active-fg: #f7f5f0;
   --drawer-bg: #1d1915;
   --drawer-border: rgba(29, 25, 21, 0.25);
   --drawer-head: #e2c28d;
@@ -201,6 +193,11 @@
   --logo-stroke: #1d1915;
   --logo-dial-left: #1d1915;
   --logo-bar: #52493f;
+
+  /* Type families */
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 @layer base {
@@ -219,7 +216,6 @@
     font-size: 16px;
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
-    transition: background-color 160ms ease, color 160ms ease;
   }
 
   /* Subtle warm brushed grain along the walnut/champagne desk */
@@ -272,10 +268,14 @@
   html[data-theme="dark"]:has(dialog:modal) {
     background-color: #0e0b09;
   }
+}
 
-  nav [role="tablist"] button:focus-visible {
-    outline-offset: -2px;
-  }
+/* Disable transitions during a theme flip so buttons and surfaces switch in one frame */
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
 }
 
 /* Masked locked cue-strip hatching inside the smoked-glass window */
@@ -308,15 +308,6 @@
     transparent 100%
   );
   pointer-events: none;
-}
-
-/* Crate tabs scroll sideways without a visible scrollbar */
-.tab-scroller {
-  scrollbar-width: none;
-}
-
-.tab-scroller::-webkit-scrollbar {
-  display: none;
 }
 
 /* Brushed Hi-Fi receiver faceplate surface */

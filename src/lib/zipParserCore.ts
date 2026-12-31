@@ -949,7 +949,6 @@ function buildCrateFromIndexedEntries(
   }
 
   const retainedEntries = new Map<string, ZipEntryMeta>();
-  let totalBytes = 0;
 
   const isSupportedMethod = (entry: ZipEntryMeta) =>
     entry.compressionMethod === 0 || entry.compressionMethod === 8;
@@ -957,7 +956,6 @@ function buildCrateFromIndexedEntries(
   const retainEntry = (key: string, value: ZipEntryMeta) => {
     if (!retainedEntries.has(key)) {
       retainedEntries.set(key, value);
-      totalBytes += value.uncompressedSize;
     }
   };
 
@@ -1136,7 +1134,6 @@ function buildCrateFromIndexedEntries(
   return {
     manifest,
     source,
-    totalBytes,
     report: {
       importedCount: validTracks.length,
       skippedTracks,
@@ -1201,7 +1198,6 @@ function fnv1a32(input: string, seed: number): number {
 
 /**
  * Deterministic 64-bit crate fingerprint (synchronous, works without crypto.subtle).
- * Re-dropping the same crate in a future session restores local stats and shuffle bags.
  */
 export function computeCrateId(manifest: CrateManifest): string {
   const trackSigs = manifest.tracks
@@ -1214,24 +1210,4 @@ export function computeCrateId(manifest: CrateManifest): string {
   const hi = fnv1a32(payload, 0x811c9dc5).toString(16).padStart(8, '0');
   const lo = fnv1a32(`cuecrate:${payload}`, 0x9e3779b9).toString(16).padStart(8, '0');
   return `crate-${hi}${lo}`;
-}
-
-/**
- * Deterministic fingerprint of the crate's track ID -> (file, title, artist) mapping.
- * Allows preserving crate-level stats if track IDs are reassigned while rejecting stale
- * persisted rounds and shuffle bags that would point at the wrong song.
- */
-export function computeTrackMapHash(
-  tracks: readonly Pick<TrackItem, 'id' | 'file' | 'title' | 'artist'>[],
-): string {
-  const entries = tracks
-    .map(
-      (t) =>
-        `${t.id}\0${t.file.trim().toLowerCase()}\0${t.title.trim().toLowerCase()}\0${t.artist.trim().toLowerCase()}`,
-    )
-    .sort();
-  const payload = entries.join('\n');
-  const hi = fnv1a32(payload, 0x811c9dc5).toString(16).padStart(8, '0');
-  const lo = fnv1a32(`trackmap:${payload}`, 0x9e3779b9).toString(16).padStart(8, '0');
-  return `${hi}${lo}`;
 }

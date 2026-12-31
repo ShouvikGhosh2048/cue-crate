@@ -62,17 +62,6 @@ export function tagGroupsEqual(
   return canonicalTagGroupsSignature(a) === canonicalTagGroupsSignature(b);
 }
 
-export function pruneTagGroups(
-  tagGroups: readonly (readonly string[])[],
-  validTagLowerSet: ReadonlySet<string>,
-): TagFilterGroups {
-  return normalizeTagGroups(
-    tagGroups.map((group) =>
-      group.filter((t) => validTagLowerSet.has(t.trim().toLowerCase())),
-    ),
-  );
-}
-
 /**
  * Conjunctive Normal Form (AND of OR-groups):
  * A track matches when it contains at least one tag from EVERY non-empty group.
@@ -139,6 +128,23 @@ export function shuffleArray<T>(items: readonly T[], rng: () => number = Math.ra
     arr[j] = tmp;
   }
   return arr;
+}
+
+export const MAX_SHUFFLE_BAGS = 8;
+
+export function updateBoundedShuffleBag(
+  bags: Map<string, string[]>,
+  key: string,
+  nextBag: string[],
+  maxBags = MAX_SHUFFLE_BAGS,
+): void {
+  bags.delete(key);
+  bags.set(key, nextBag);
+  while (bags.size > maxBags) {
+    const oldestKey = bags.keys().next().value;
+    if (oldestKey === undefined) break;
+    bags.delete(oldestKey);
+  }
 }
 
 export interface ShuffleDrawResult {

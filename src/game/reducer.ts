@@ -11,18 +11,14 @@ import {
 import { normalizeArtist } from '../lib/search';
 
 export function createRound(params: {
-  crateId: string;
   revisionId: string;
-  trackMapHash?: string;
   trackId: string;
   cueMode: CueMode;
   stepDurations: StepDurations;
   activeTagGroups: TagFilterGroups;
 }): RoundState {
   return {
-    crateId: params.crateId,
     revisionId: params.revisionId,
-    ...(params.trackMapHash ? { trackMapHash: params.trackMapHash } : {}),
     trackId: params.trackId,
     cueMode: params.cueMode,
     cueOffset: null,

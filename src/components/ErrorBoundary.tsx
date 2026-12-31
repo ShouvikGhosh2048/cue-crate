@@ -19,24 +19,6 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     console.error('CueCrate render error:', error, info.componentStack);
   }
 
-  private handleResetAndReload = () => {
-    try {
-      const keysToRemove: string[] = [];
-      for (let i = 0; i < window.localStorage.length; i++) {
-        const key = window.localStorage.key(i);
-        if (key && key.startsWith('cuecrate:v1:round:')) {
-          keysToRemove.push(key);
-        }
-      }
-      for (const key of keysToRemove) {
-        window.localStorage.removeItem(key);
-      }
-    } catch {
-      // Ignore storage errors
-    }
-    window.location.reload();
-  };
-
   render(): ReactNode {
     if (!this.state.hasError) {
       return this.props.children;
@@ -49,7 +31,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             Something went wrong
           </h1>
           <p className="text-sm text-[var(--vinyl-ink-muted)]">
-            CueCrate hit an unexpected display error. Your stats are safe in this browser.
+            CueCrate hit an unexpected display error. Reload to start fresh.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
             <button
@@ -58,13 +40,6 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               className="riso-btn-primary rounded-lg px-4 py-2 text-sm font-semibold"
             >
               Reload
-            </button>
-            <button
-              type="button"
-              onClick={this.handleResetAndReload}
-              className="riso-btn-tertiary rounded-lg px-4 py-2 text-sm font-semibold"
-            >
-              Reset saved round
             </button>
           </div>
         </div>

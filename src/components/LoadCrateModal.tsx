@@ -9,10 +9,11 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type {
-  ImportReport,
-  LoadedCrate,
-  ParsedZipCrate,
+import {
+  createEmptyStats,
+  type ImportReport,
+  type LoadedCrate,
+  type ParsedZipCrate,
 } from '../types/crate';
 import { parseZipFile } from '../lib/zipLoader';
 import { getDemoCrateUrl } from '../lib/demoCrate';
@@ -21,21 +22,11 @@ import {
   DEFAULT_ZIP_LIMITS,
   formatLimitSize,
 } from '../lib/zipParserCore';
-import { loadCrateStats, migrateLegacyIndexedDbMetadata } from '../lib/persistence';
 import { CRATE_AGENT_PROMPT, copyTextToClipboard } from '../lib/agentPrompt';
 
 interface LoadCrateModalProps {
-  crates: LoadedCrate[];
   onClose: () => void;
   onImported: (crate: LoadedCrate, report: ImportReport) => void;
-  onCloseCrate: (crateId: string) => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function createRevisionId(): string {
@@ -46,10 +37,8 @@ function createRevisionId(): string {
 }
 
 export function LoadCrateModal({
-  crates,
   onClose,
   onImported,
-  onCloseCrate,
 }: LoadCrateModalProps) {
   const [isDragging, setIsDragging] = useState(false);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
@@ -91,10 +80,8 @@ export function LoadCrateModal({
     const loaded: LoadedCrate = {
       id: crateId,
       revisionId: createRevisionId(),
-      loadedAt: Date.now(),
-      sizeBytes: parsed.totalBytes,
       manifest: parsed.manifest,
-      stats: loadCrateStats(crateId),
+      stats: createEmptyStats(),
       source: parsed.source,
     };
 
@@ -123,7 +110,6 @@ export function LoadCrateModal({
     abortRef.current = controller;
     setBusyLabel('Reading crate…');
     try {
-      await migrateLegacyIndexedDbMetadata();
       const parsed = await parseZipFile(
         file,
         file.name,
@@ -372,44 +358,6 @@ export function LoadCrateModal({
                   Start playing
                 </button>
               </div>
-            </div>
-          )}
-
-          {/* Open session crates */}
-          {crates.length > 0 && (
-            <div className="space-y-2 border-t border-[var(--sleeve-rule)] pt-4">
-              <h3 className="text-sm font-semibold text-[var(--vinyl-ink)]">
-                Open crates
-              </h3>
-              <ul className="divide-y divide-[var(--sleeve-rule)] rounded-md border border-[var(--sleeve-rule)] bg-[var(--sleeve-paper)]">
-                {crates.map((crate) => (
-                  <li
-                    key={crate.id}
-                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm"
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate font-medium text-[var(--vinyl-ink)]">
-                        {crate.manifest.name}
-                      </div>
-                      <div className="text-xs tabular-nums text-[var(--vinyl-ink-muted)]">
-                        {crate.manifest.tracks.length}{' '}
-                        {crate.manifest.tracks.length === 1 ? 'track' : 'tracks'},{' '}
-                        {formatBytes(crate.sizeBytes)}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={Boolean(busyLabel)}
-                      onClick={() => onCloseCrate(crate.id)}
-                      aria-label={`Close ${crate.manifest.name}`}
-                      className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-1 text-xs font-medium text-[var(--vinyl-ink-muted)] hover:bg-[var(--sleeve-inset)] hover:text-[var(--vinyl-ink)]"
-                    >
-                      <X className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Close</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
             </div>
           )}
 

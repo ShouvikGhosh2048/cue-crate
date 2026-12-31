@@ -33,20 +33,12 @@ export interface CrateManifest {
 }
 
 export interface CrateStats {
-  played: number;
-  won: number;
   currentStreak: number;
-  bestStreak: number;
-  distribution: [number, number, number, number, number, number];
 }
 
 export function createEmptyStats(): CrateStats {
   return {
-    played: 0,
-    won: 0,
     currentStreak: 0,
-    bestStreak: 0,
-    distribution: [0, 0, 0, 0, 0, 0],
   };
 }
 
@@ -57,9 +49,6 @@ export interface CrateSource {
 export interface LoadedCrate {
   id: string;
   revisionId: string;
-  isBuiltIn?: boolean;
-  loadedAt: number;
-  sizeBytes: number;
   manifest: CrateManifest;
   stats: CrateStats;
   source: CrateSource;
@@ -79,7 +68,6 @@ export interface ImportReport {
 export interface ParsedZipCrate {
   manifest: CrateManifest;
   source: CrateSource;
-  totalBytes: number;
   report: ImportReport;
 }
 
@@ -101,9 +89,7 @@ export type GuessEntry =
 export type RoundStatus = 'playing' | 'won' | 'lost';
 
 export interface RoundState {
-  crateId: string;
   revisionId: string;
-  trackMapHash?: string;
   trackId: string;
   cueMode: CueMode;
   cueOffset: number | null;

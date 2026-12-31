@@ -4,7 +4,7 @@ Bring your own `.zip` crate of music tracks and play a Heardle-style guessing ga
 
 ## Features
 
-- **100% client-side & zero hidden storage:** Audio entries are indexed lazily from the `.zip` Central Directory and read on demand via `Blob.slice()` for the current tab session only—nothing is uploaded and no audio blobs are copied into IndexedDB. Lightweight stats, filter preferences, and shuffle bags persist in `localStorage`.
+- **100% client-side & zero reload caching:** Audio entries are indexed lazily from the `.zip` Central Directory and read on demand via `Blob.slice()` for the active crate in the current tab session only—nothing is uploaded and nothing is persisted across reloads. Loading a new crate replaces the active crate.
 - **Homepage & self-contained AI agent prompt:** Land on a clean overview to try the built-in **Classical Masterworks (Demo)** (16 public-domain and CC0 recordings; see [recording sources and licenses](./public/DEMO_CREDITS.md)), load your own local `.zip`, or copy a self-contained prompt so any AI coding agent can build a valid CueCrate `.zip` from your local music folder.
 - **Flexible cue modes:** Play classic **Intro** (`0:00`), **Custom cue** (`cueStart` from `crate.json`), or **Random clip** (samples several positions to avoid silence when possible).
 - **Endless shuffle & AND / OR tag filters:** Combine tag groups with OR within a group and AND across groups—such as `(anime opening) AND (naruto OR dbz)`—with non-repeating Fisher–Yates shuffle bags, per-crate streak tracking, and right-artist feedback.

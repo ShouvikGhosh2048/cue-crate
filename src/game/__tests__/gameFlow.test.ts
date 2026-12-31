@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   applyDecodedCue,
   createRound,
@@ -10,25 +10,12 @@ import {
   canonicalTagGroupsSignature,
   drawNextTrackId,
   filterTracksByTagGroups,
+  MAX_SHUFFLE_BAGS,
   tagGroupsEqual,
+  updateBoundedShuffleBag,
 } from '../shuffleBag';
 import { normalizeArtist, searchTracks } from '../../lib/search';
 import { DEFAULT_STEP_DURATIONS, type RoundState, type TrackItem } from '../../types/crate';
-import {
-  clearPersistedRound,
-  loadCratePrefs,
-  loadCrateStats,
-  loadPersistedRound,
-  loadShuffleBag,
-  migrateLegacyIndexedDbMetadata,
-  recordRoundResultLocal,
-  savePersistedRound,
-  saveShuffleBag,
-  syncCrateTrackMapHash,
-} from '../../lib/persistence';
-import { computeCrateId, computeTrackMapHash } from '../../lib/zipParserCore';
-import { DEMO_CRATE_ID } from '../../lib/demoCrate';
-import { computeEffectiveSteps } from '../../audio/analysis';
 
 const TRACKS: TrackItem[] = [
   {
@@ -95,14 +82,10 @@ const ANIME_TRACKS: TrackItem[] = [
   },
 ];
 
-describe('gameplay reducer, search, AND/OR tag filters, shuffle bag, and localStorage persistence', () => {
-  beforeEach(() => {
-    window.localStorage.clear();
-  });
+describe('gameplay reducer, search, AND/OR tag filters, and shuffle bag', () => {
 
   it('scores exact, right-artist, miss, prevents duplicates, and ends on 6th attempt', () => {
     let round = createRound({
-      crateId: 'c1',
       revisionId: 'r1',
       trackId: 't1',
       cueMode: 'intro',
@@ -157,12 +140,11 @@ describe('gameplay reducer, search, AND/OR tag filters, shuffle bag, and localSt
     ).toBe(true);
     expect(canonicalTagGroupsSignature([])).toBe('[]');
     expect(canonicalTagGroupsSignature([[]])).toBe('[]');
-
-    // Shuffle bag shares key across equivalent group orderings
-    saveShuffleBag('anime-crate', [['anime opening'], ['naruto', 'dbz']], ['a3']);
     expect(
-      loadShuffleBag('anime-crate', [['DBZ', 'Naruto'], ['Anime Opening']]),
-    ).toEqual(['a3']);
+      canonicalTagGroupsSignature([['anime opening'], ['naruto', 'dbz']]),
+    ).toBe(
+      canonicalTagGroupsSignature([['DBZ', 'Naruto'], ['Anime Opening']]),
+    );
   });
 
   it('avoids immediate repeats on shuffle refill', () => {
@@ -173,6 +155,24 @@ describe('gameplay reducer, search, AND/OR tag filters, shuffle bag, and localSt
       const draw = drawNextTrackId(['t1', 't2'], [], 't1');
       expect(draw.nextTrackId).toBe('t2');
     }
+  });
+
+  it('evicts the least-recently-used shuffle bag when more than MAX_SHUFFLE_BAGS distinct filters are used', () => {
+    const bags = new Map<string, string[]>();
+    for (let i = 0; i < MAX_SHUFFLE_BAGS; i++) {
+      updateBoundedShuffleBag(bags, `filter-${i}`, [`track-${i}`]);
+    }
+    expect(bags.size).toBe(MAX_SHUFFLE_BAGS);
+
+    // Touch filter-0 so filter-1 becomes the oldest entry
+    updateBoundedShuffleBag(bags, 'filter-0', ['track-0-refreshed']);
+    // Adding a 9th distinct filter evicts filter-1 while retaining filter-0 and filter-8
+    updateBoundedShuffleBag(bags, 'filter-8', ['track-8']);
+
+    expect(bags.size).toBe(MAX_SHUFFLE_BAGS);
+    expect(bags.has('filter-1')).toBe(false);
+    expect(bags.get('filter-0')).toEqual(['track-0-refreshed']);
+    expect(bags.get('filter-8')).toEqual(['track-8']);
   });
 
   it('searches aliases and flags duplicate titles for disambiguation', () => {
@@ -209,463 +209,21 @@ describe('gameplay reducer, search, AND/OR tag filters, shuffle bag, and localSt
     expect(searchTracks(tracks, '清晨', new Set()).map((m) => m.track.id)).toEqual(['t2']);
   });
 
-  it('persists round state, records stats in localStorage, and migrates legacy activeTags/selectedTags', () => {
-    const round = submitSkip(
-      createRound({
-        crateId: 'persist-test',
-        revisionId: 'rev-1',
-        trackId: 't1',
-        cueMode: 'random',
-        stepDurations: DEFAULT_STEP_DURATIONS,
-        activeTagGroups: [['classical'], ['piano', 'german']],
-      }),
-    );
-    const frozen = { ...round, cueOffset: 12.5 };
-    savePersistedRound(frozen);
-    expect(loadPersistedRound('persist-test')).toEqual(frozen);
-
-    // Legacy prefs migration (selectedTags -> tagGroups)
-    window.localStorage.setItem(
-      'cuecrate:v1:pref:legacy-crate',
-      JSON.stringify({ cueMode: 'custom', selectedTags: ['naruto', 'dbz'] }),
-    );
-    expect(loadCratePrefs('legacy-crate', 'intro')).toEqual({
-      cueMode: 'custom',
-      tagGroups: [['naruto', 'dbz']],
-    });
-
-    // Legacy round migration (activeTags -> activeTagGroups)
-    window.localStorage.setItem(
-      'cuecrate:v1:round:legacy-crate',
-      JSON.stringify({
-        crateId: 'legacy-crate',
-        revisionId: 'r1',
-        trackId: 't1',
-        cueMode: 'intro',
-        cueOffset: 0,
-        cueWarning: null,
-        effectiveSteps: DEFAULT_STEP_DURATIONS,
-        stageIndex: 1,
-        guesses: [{ kind: 'skip', stageIndex: 0 }],
-        status: 'playing',
-        statsRecorded: false,
-        activeTags: ['classical'],
-      }),
-    );
-    expect(loadPersistedRound('legacy-crate')?.activeTagGroups).toEqual([['classical']]);
-
-    // Local stats persistence
-    const s1 = recordRoundResultLocal('persist-test', { won: true, winningStageIndex: 1 });
-    expect(s1.played).toBe(1);
-    expect(s1.won).toBe(1);
-    expect(s1.currentStreak).toBe(1);
-    expect(s1.bestStreak).toBe(1);
-    expect(s1.distribution[1]).toBe(1);
-
-    const s2 = recordRoundResultLocal('persist-test', { won: false });
-    expect(s2.played).toBe(2);
-    expect(s2.currentStreak).toBe(0);
-    expect(s2.bestStreak).toBe(1);
-    expect(loadCrateStats('persist-test')).toEqual(s2);
-  });
-
-  it('rejects corrupted persisted rounds instead of crashing', () => {
-    const validBase: RoundState = {
-      crateId: 'corrupt-crate',
+  it('applies decoded cue metadata to an active round', () => {
+    const base: RoundState = createRound({
       revisionId: 'r1',
       trackId: 't1',
       cueMode: 'intro',
-      cueOffset: 0,
-      cueWarning: null,
-      effectiveSteps: DEFAULT_STEP_DURATIONS,
-      stageIndex: 1,
-      guesses: [{ kind: 'skip', stageIndex: 0 }],
-      status: 'playing',
-      statsRecorded: false,
+      stepDurations: DEFAULT_STEP_DURATIONS,
       activeTagGroups: [],
-    };
-
-    // Null guess entry
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({ ...validBase, guesses: [null] }),
-    );
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-
-    // More than 6 guesses
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({
-        ...validBase,
-        guesses: Array.from({ length: 7 }, (_, i) => ({ kind: 'skip', stageIndex: i % 6 })),
-      }),
-    );
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-
-    // Invalid stageIndex
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({ ...validBase, stageIndex: 9 }),
-    );
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-
-    // Decreasing effectiveSteps rejected
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({ ...validBase, effectiveSteps: [1, 5, 4, 7, 11, 16] }),
-    );
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-
-    // Valid rounded non-decreasing steps for a 120ms recording are accepted
-    const shortSteps = computeEffectiveSteps(DEFAULT_STEP_DURATIONS, 0.12);
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({ ...validBase, effectiveSteps: shortSteps }),
-    );
-    expect(loadPersistedRound('corrupt-crate')?.effectiveSteps).toEqual(shortSteps);
-
-    // Impossible guess identity: different track marked exact
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({
-        ...validBase,
-        status: 'won',
-        stageIndex: 0,
-        guesses: [
-          {
-            kind: 'guess',
-            stageIndex: 0,
-            trackId: 'other-track',
-            title: 'Other',
-            artist: 'Other',
-            outcome: 'exact',
-          },
-        ],
-      }),
-    );
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-
-    // Impossible guess identity: actual target marked miss
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({
-        ...validBase,
-        status: 'playing',
-        stageIndex: 1,
-        guesses: [
-          {
-            kind: 'guess',
-            stageIndex: 0,
-            trackId: 't1',
-            title: 'Ode to Joy',
-            artist: 'Ludwig van Beethoven',
-            outcome: 'miss',
-          },
-        ],
-      }),
-    );
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-
-    // Impossible won round with zero guesses
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({ ...validBase, status: 'won', guesses: [], stageIndex: 0 }),
-    );
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-
-    // Impossible playing round with statsRecorded=true
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({ ...validBase, status: 'playing', statsRecorded: true }),
-    );
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-
-    // Impossible lost round with fewer than 6 guesses
-    window.localStorage.setItem(
-      'cuecrate:v1:round:corrupt-crate',
-      JSON.stringify({ ...validBase, status: 'lost', stageIndex: 5 }),
-    );
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-
-    // Validated cueOffset from resolveCueForTrack replaces a stale saved offset on shorter recordings
-    const staleOffsetRound = { ...validBase, cueOffset: 12 };
-    const updated = applyDecodedCue(staleOffsetRound, {
+    });
+    const updated = applyDecodedCue(base, {
       cueOffset: 0,
       cueWarning: 'Short track',
       effectiveSteps: [0.5, 1, 2, 3, 4, 6],
     });
     expect(updated.cueOffset).toBe(0);
-
-    // clearPersistedRound removes saved round cleanly
-    savePersistedRound(validBase as ReturnType<typeof createRound>);
-    expect(loadPersistedRound('corrupt-crate')).not.toBeNull();
-    clearPersistedRound('corrupt-crate');
-    expect(loadPersistedRound('corrupt-crate')).toBeNull();
-  });
-
-  it('prevents corrupted bag-order metadata from deleting unrelated keys', () => {
-    const round = createRound({
-      crateId: 'lru-safe',
-      revisionId: 'r1',
-      trackId: 't1',
-      cueMode: 'intro',
-      stepDurations: DEFAULT_STEP_DURATIONS,
-      activeTagGroups: [],
-    });
-    savePersistedRound(round);
-
-    // Poison bag-order with the round key and fill past MAX_BAGS_PER_CRATE
-    window.localStorage.setItem(
-      'cuecrate:v1:bag-order:lru-safe',
-      JSON.stringify(['cuecrate:v1:round:lru-safe', 'cuecrate:v1:stats:lru-safe']),
-    );
-    for (let i = 0; i < 10; i++) {
-      saveShuffleBag('lru-safe', [[`t${i}`]], [`id-${i}`]);
-    }
-
-    expect(loadPersistedRound('lru-safe')).toEqual(round);
-  });
-
-  it('migrates legacy IndexedDB crate stats, prefs, and rounds before deleting cue-crate-db', async () => {
-    const legacyManifest = {
-      version: 1,
-      name: 'My Old Pack',
-      defaultCueMode: 'intro' as const,
-      stepDurations: DEFAULT_STEP_DURATIONS,
-      tracks: TRACKS,
-    };
-    const oldId = 'crate-legacy-random-uuid';
-    const newId = computeCrateId(legacyManifest);
-
-    // Legacy prefs and round stored under old random ID with legacy selectedTags/activeTags
-    window.localStorage.setItem(
-      `cuecrate:v1:pref:${oldId}`,
-      JSON.stringify({ cueMode: 'random', selectedTags: ['classical'] }),
-    );
-    window.localStorage.setItem(
-      `cuecrate:v1:round:${oldId}`,
-      JSON.stringify({
-        crateId: oldId,
-        revisionId: 'old-rev',
-        trackId: 't1',
-        cueMode: 'random',
-        cueOffset: 4,
-        cueWarning: null,
-        effectiveSteps: DEFAULT_STEP_DURATIONS,
-        stageIndex: 1,
-        guesses: [{ kind: 'skip', stageIndex: 0 }],
-        status: 'playing',
-        statsRecorded: false,
-        activeTags: ['classical'],
-      }),
-    );
-
-    const legacyRecords = [
-      {
-        id: oldId,
-        isBuiltIn: false,
-        manifest: legacyManifest,
-        stats: {
-          played: 7,
-          won: 5,
-          currentStreak: 2,
-          bestStreak: 4,
-          distribution: [1, 2, 1, 1, 0, 0],
-        },
-      },
-      {
-        id: DEMO_CRATE_ID,
-        isBuiltIn: true,
-        manifest: legacyManifest,
-        stats: {
-          played: 2,
-          won: 1,
-          currentStreak: 1,
-          bestStreak: 1,
-          distribution: [1, 0, 0, 0, 0, 0],
-        },
-      },
-    ];
-
-    let deletedDbName: string | null = null;
-    let deletedBeforeRead = false;
-    let readDone = false;
-
-    const fakeIndexedDb = {
-      databases: vi.fn(async () => [{ name: 'cue-crate-db', version: 2 }]),
-      open: vi.fn(() => {
-        const req: Record<string, unknown> = {};
-        queueMicrotask(() => {
-          const fakeDb = {
-            objectStoreNames: { contains: (name: string) => name === 'crates' },
-            close: vi.fn(),
-            transaction: () => ({
-              objectStore: () => ({
-                getAll: () => {
-                  const getReq: Record<string, unknown> = {};
-                  queueMicrotask(() => {
-                    readDone = true;
-                    getReq.result = legacyRecords;
-                    (getReq.onsuccess as (() => void) | undefined)?.();
-                  });
-                  return getReq;
-                },
-              }),
-            }),
-          };
-          req.result = fakeDb;
-          (req.onsuccess as (() => void) | undefined)?.();
-        });
-        return req;
-      }),
-      deleteDatabase: vi.fn((name: string) => {
-        deletedDbName = name;
-        if (!readDone) deletedBeforeRead = true;
-        const delReq: Record<string, unknown> = {};
-        queueMicrotask(() => {
-          (delReq.onsuccess as (() => void) | undefined)?.();
-        });
-        return delReq;
-      }),
-    };
-
-    const originalIdb = globalThis.indexedDB;
-    Object.defineProperty(globalThis, 'indexedDB', {
-      configurable: true,
-      writable: true,
-      value: fakeIndexedDb,
-    });
-    try {
-      // Simulate quota failure on first migration: legacy DB must NOT be deleted!
-      const setItemSpy = vi
-        .spyOn(Storage.prototype, 'setItem')
-        .mockImplementation(() => {
-          throw new DOMException('Quota exceeded', 'QuotaExceededError');
-        });
-      try {
-        await migrateLegacyIndexedDbMetadata();
-      } finally {
-        setItemSpy.mockRestore();
-      }
-      expect(deletedDbName).toBeNull();
-      expect(window.localStorage.getItem('cuecrate:v1:idb-migrated')).toBeNull();
-
-      // Legacy filtered shuffle bags (both remapped local crate AND unchanged demo ID)
-      window.localStorage.setItem(
-        `cuecrate:v1:bag:${oldId}::["classical"]`,
-        JSON.stringify(['t2']),
-      );
-      window.localStorage.setItem(
-        `cuecrate:v1:bag:${DEMO_CRATE_ID}::["german"]`,
-        JSON.stringify(['d2']),
-      );
-
-      // Now retry migration with storage writable -> succeeds and deletes DB
-      await migrateLegacyIndexedDbMetadata();
-
-      expect(deletedBeforeRead).toBe(false);
-      expect(deletedDbName).toBe('cue-crate-db');
-      expect(loadCrateStats(newId)).toEqual(legacyRecords[0]!.stats);
-      expect(loadCratePrefs(newId, 'intro')).toEqual({
-        cueMode: 'random',
-        tagGroups: [['classical']],
-      });
-      expect(
-        window.localStorage.getItem(`cuecrate:v1:bag:${newId}::[["classical"]]`),
-      ).toBe(JSON.stringify(['t2']));
-      expect(
-        window.localStorage.getItem(`cuecrate:v1:bag:${DEMO_CRATE_ID}::[["german"]]`),
-      ).toBe(JSON.stringify(['d2']));
-      expect(loadShuffleBag(newId, [['classical']])).toEqual(['t2']);
-      expect(loadShuffleBag(DEMO_CRATE_ID, [['german']])).toEqual(['d2']);
-      const migratedRound = loadPersistedRound(newId);
-      expect(migratedRound?.crateId).toBe(newId);
-      expect(migratedRound?.trackId).toBe('t1');
-      expect(migratedRound?.activeTagGroups).toEqual([['classical']]);
-    } finally {
-      Object.defineProperty(globalThis, 'indexedDB', {
-        configurable: true,
-        writable: true,
-        value: originalIdb,
-      });
-    }
-  });
-
-  it('does not reject when indexedDB getter throws SecurityError and clears stale bags when track IDs are reassigned', async () => {
-    const originalDesc = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
-    Object.defineProperty(globalThis, 'indexedDB', {
-      configurable: true,
-      get() {
-        throw new DOMException('Blocked', 'SecurityError');
-      },
-    });
-    try {
-      await expect(migrateLegacyIndexedDbMetadata()).resolves.toBeUndefined();
-    } finally {
-      if (originalDesc) {
-        Object.defineProperty(globalThis, 'indexedDB', originalDesc);
-      }
-    }
-
-    // Track ID reassignment clears stale shuffle bags while keeping stats intact
-    const hashA = computeTrackMapHash(TRACKS);
-    const swappedTracks = [
-      { ...TRACKS[0]!, id: 't2' },
-      { ...TRACKS[1]!, id: 't1' },
-      TRACKS[2]!,
-    ];
-    const hashB = computeTrackMapHash(swappedTracks);
-    expect(hashA).not.toBe(hashB);
-
-    recordRoundResultLocal('swap-crate', { won: true, winningStageIndex: 0 });
-    saveShuffleBag('swap-crate', [], ['t1', 't2']);
-    expect(syncCrateTrackMapHash('swap-crate', hashA)).toBe(false);
-    expect(loadShuffleBag('swap-crate', [])).toEqual(['t1', 't2']);
-
-    expect(syncCrateTrackMapHash('swap-crate', hashB)).toBe(true);
-    expect(loadShuffleBag('swap-crate', [])).toEqual([]);
-    expect(loadCrateStats('swap-crate').won).toBe(1);
-  });
-
-  it('caps shuffle bags per crate and keeps stats advancing under storage quota failures', () => {
-    for (let i = 0; i < 12; i++) {
-      saveShuffleBag('bag-cap-crate', [[`tag-${i}`]], [`t-${i}`]);
-    }
-    const remainingBagKeys = Object.keys(window.localStorage).filter((k) =>
-      k.startsWith('cuecrate:v1:bag:bag-cap-crate::'),
-    );
-    expect(remainingBagKeys.length).toBeLessThanOrEqual(8);
-
-    // First round writes normally
-    const s1 = recordRoundResultLocal('quota-crate', { won: true, winningStageIndex: 0 });
-    expect(s1.played).toBe(1);
-    expect(s1.currentStreak).toBe(1);
-
-    // Block all setItem writes; fallbackStats still advances session stats cleanly
-    const setItemSpy = vi
-      .spyOn(Storage.prototype, 'setItem')
-      .mockImplementation(() => {
-        throw new DOMException('Quota exceeded', 'QuotaExceededError');
-      });
-    try {
-      const s2 = recordRoundResultLocal(
-        'quota-crate',
-        { won: true, winningStageIndex: 1 },
-        s1,
-      );
-      const s3 = recordRoundResultLocal(
-        'quota-crate',
-        { won: true, winningStageIndex: 2 },
-        s2,
-      );
-      expect(s2.played).toBe(2);
-      expect(s2.currentStreak).toBe(2);
-      expect(s3.played).toBe(3);
-      expect(s3.won).toBe(3);
-      expect(s3.currentStreak).toBe(3);
-      expect(s3.bestStreak).toBe(3);
-    } finally {
-      setItemSpy.mockRestore();
-    }
+    expect(updated.cueWarning).toBe('Short track');
+    expect(updated.effectiveSteps).toEqual([0.5, 1, 2, 3, 4, 6]);
   });
 });

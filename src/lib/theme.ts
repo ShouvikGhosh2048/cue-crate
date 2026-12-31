@@ -1,24 +1,46 @@
 export type ThemeMode = 'dark' | 'light';
 
-const THEME_STORAGE_KEY = 'cuecrate:v1:theme';
-
-export function loadInitialTheme(): ThemeMode {
+export function getSystemTheme(): ThemeMode {
   try {
-    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (stored === 'dark' || stored === 'light') {
-      return stored;
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches
+    ) {
+      return 'dark';
     }
   } catch {
-    // Ignore storage errors
+    // Ignore matchMedia errors
   }
-  return 'dark';
+  return 'light';
 }
 
+export function loadInitialTheme(): ThemeMode {
+  return getSystemTheme();
+}
+
+let themeSwitchRafId: number | null = null;
+
 export function applyTheme(theme: ThemeMode): void {
-  document.documentElement.dataset.theme = theme;
-  try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-  } catch {
-    // Ignore storage errors
+  const root = document.documentElement;
+  if (root.dataset.theme !== theme) {
+    if (
+      themeSwitchRafId !== null &&
+      typeof window.cancelAnimationFrame === 'function'
+    ) {
+      window.cancelAnimationFrame(themeSwitchRafId);
+      themeSwitchRafId = null;
+    }
+    root.classList.add('theme-switching');
+    root.dataset.theme = theme;
+    void root.offsetHeight;
+    if (typeof window.requestAnimationFrame === 'function') {
+      themeSwitchRafId = window.requestAnimationFrame(() => {
+        themeSwitchRafId = null;
+        root.classList.remove('theme-switching');
+      });
+    } else {
+      root.classList.remove('theme-switching');
+    }
   }
 }

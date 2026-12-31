@@ -17,13 +17,12 @@ import { ThemeToggle } from './ThemeToggle';
 interface HomePageProps {
   theme: ThemeMode;
   onChangeTheme: (next: ThemeMode) => void;
-  sessionCrates: LoadedCrate[];
-  activeCrateId: string | null;
+  activeCrate: LoadedCrate | null;
   demoLoading: boolean;
   demoError: string | null;
   onTryDemo: () => void;
   onOpenLoadModal: () => void;
-  onResumeCrate: (crateId: string) => void;
+  onResumeCrate: () => void;
 }
 
 const PREVIEW_BAR_HEIGHTS = [
@@ -40,8 +39,7 @@ const PREVIEW_STEPS = [1, 2, 4, 7, 11, 16] as const;
 export function HomePage({
   theme,
   onChangeTheme,
-  sessionCrates,
-  activeCrateId,
+  activeCrate,
   demoLoading,
   demoError,
   onTryDemo,
@@ -61,8 +59,7 @@ export function HomePage({
     };
   }, []);
 
-  const resumeTarget =
-    sessionCrates.find((c) => c.id === activeCrateId) ?? sessionCrates[0] ?? null;
+  const resumeTarget = activeCrate;
 
   const handleCopyPrompt = async () => {
     const ok = await copyTextToClipboard(CRATE_AGENT_PROMPT);
@@ -107,7 +104,7 @@ export function HomePage({
             {resumeTarget && (
               <button
                 type="button"
-                onClick={() => onResumeCrate(resumeTarget.id)}
+                onClick={onResumeCrate}
                 className="inline-flex items-center gap-1.5 rounded-full border border-[var(--riso-mint-border)] bg-[var(--riso-mint-wash)] px-3 py-1 text-xs font-semibold text-[var(--riso-mint-fg)] transition-colors hover:bg-[var(--riso-mint-wash-hover)]"
               >
                 <Play className="h-3 w-3 fill-current" aria-hidden="true" />
@@ -193,7 +190,7 @@ export function HomePage({
                   <button
                     type="button"
                     aria-expanded={showPrompt}
-                    aria-controls="agent-prompt-preview"
+                    aria-controls={showPrompt ? 'agent-prompt-preview' : undefined}
                     onClick={() => setShowPrompt((v) => !v)}
                     className="font-medium text-[var(--vinyl-ink-muted)] underline decoration-[var(--sleeve-rule-strong)] underline-offset-3 hover:text-[var(--vinyl-ink)] hover:decoration-[var(--vinyl-ink)]"
                   >
@@ -386,8 +383,8 @@ export function HomePage({
                   <span>Local to this tab</span>
                 </dt>
                 <dd className="text-[12.5px] leading-[1.54] text-[var(--vinyl-ink-muted)]">
-                  Your music stays in your .zip and is never uploaded. Only progress
-                  and preferences are saved.
+                  Your music stays in your .zip and is never uploaded. Nothing is
+                  saved when you reload.
                 </dd>
               </div>
             </dl>

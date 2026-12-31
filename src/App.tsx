@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, SlidersHorizontal, Flame, RotateCcw } from 'lucide-react';
-import type {
-  CueMode,
-  DecodedTrackMeta,
-  ImportReport,
-  LoadedCrate,
-  RoundState,
-  TagFilterGroups,
-  TrackItem,
+import { AlertCircle, Flame, FolderPlus, RotateCcw, SlidersHorizontal } from 'lucide-react';
+import {
+  createEmptyStats,
+  type CueMode,
+  type DecodedTrackMeta,
+  type ImportReport,
+  type LoadedCrate,
+  type RoundState,
+  type TagFilterGroups,
+  type TrackItem,
 } from './types/crate';
 import {
   blobToArrayBuffer,
@@ -16,25 +17,8 @@ import {
 } from './audio/engine';
 import { extractWaveformPeaks, resolveCueForTrack } from './audio/analysis';
 import { parseZipFile } from './lib/zipLoader';
-import {
-  computeTrackMapHash,
-  ZipImportError,
-  ZipSourceReadError,
-} from './lib/zipParserCore';
+import { ZipImportError, ZipSourceReadError } from './lib/zipParserCore';
 import { DEMO_CRATE_ID, fetchDemoCrateZipBlob } from './lib/demoCrate';
-import {
-  clearPersistedRound,
-  loadCratePrefs,
-  loadCrateStats,
-  loadPersistedRound,
-  loadShuffleBag,
-  migrateLegacyIndexedDbMetadata,
-  recordRoundResultLocal,
-  saveCratePrefs,
-  savePersistedRound,
-  saveShuffleBag,
-  syncCrateTrackMapHash,
-} from './lib/persistence';
 import {
   applyDecodedCue,
   createRound,
@@ -45,14 +29,14 @@ import {
   submitTrackGuess,
 } from './game/reducer';
 import {
+  canonicalTagGroupsSignature,
   collectCrateTags,
   drawNextTrackId,
   filterTracksByTagGroups,
   normalizeTagGroups,
-  pruneTagGroups,
   tagGroupsEqual,
+  updateBoundedShuffleBag,
 } from './game/shuffleBag';
-import { CrateTabs } from './components/CrateTabs';
 import { CueStrip } from './components/CueStrip';
 import { FilterDrawer } from './components/FilterDrawer';
 import { GuessBoard } from './components/GuessBoard';
@@ -62,7 +46,11 @@ import { LoadCrateModal } from './components/LoadCrateModal';
 import { HomePage } from './components/HomePage';
 import { BrandLogo } from './components/BrandLogo';
 import { ThemeToggle } from './components/ThemeToggle';
-import { applyTheme, loadInitialTheme, type ThemeMode } from './lib/theme';
+import {
+  applyTheme,
+  loadInitialTheme,
+  type ThemeMode,
+} from './lib/theme';
 
 type AppView = 'home' | 'play';
 
@@ -87,9 +75,9 @@ export function App() {
   }, []);
 
   const [theme, setTheme] = useState<ThemeMode>(() => loadInitialTheme());
+  const hasManualThemeRef = useRef(false);
   const [view, setView] = useState<AppView>('home');
-  const [crates, setCrates] = useState<LoadedCrate[]>([]);
-  const [activeCrateId, setActiveCrateId] = useState<string | null>(null);
+  const [activeCrate, setActiveCrate] = useState<LoadedCrate | null>(null);
 
   const [demoLoading, setDemoLoading] = useState(false);
   const [demoError, setDemoError] = useState<string | null>(null);
@@ -110,12 +98,8 @@ export function App() {
   const [loadModalOpen, setLoadModalOpen] = useState(false);
 
   const failedDecodeIdsRef = useRef<Set<string>>(new Set());
+  const shuffleBagsRef = useRef<Map<string, string[]>>(new Map());
   const demoAbortRef = useRef<AbortController | null>(null);
-
-  const activeCrate = useMemo(
-    () => crates.find((c) => c.id === activeCrateId) ?? null,
-    [crates, activeCrateId],
-  );
 
   const availableTags = useMemo(
     () => (activeCrate ? collectCrateTags(activeCrate.manifest.tracks) : []),
@@ -147,14 +131,48 @@ export function App() {
     return ids;
   }, [round]);
 
-  // Keep document theme attribute and localStorage in sync
+  const handleChangeTheme = useCallback((next: ThemeMode) => {
+    hasManualThemeRef.current = true;
+    setTheme(next);
+    applyTheme(next);
+  }, []);
+
+  // Keep document theme attribute in sync without persisting across reloads
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
 
-  // One-time best-effort migration of legacy IndexedDB metadata before removing cue-crate-db
+  // Follow system color scheme changes unless the user manually chose a theme in this session
   useEffect(() => {
-    void migrateLegacyIndexedDbMetadata();
+    let mq: MediaQueryList;
+    try {
+      if (typeof window.matchMedia !== 'function') return;
+      mq = window.matchMedia('(prefers-color-scheme: dark)');
+    } catch {
+      return;
+    }
+
+    const onChange = (event: MediaQueryListEvent) => {
+      if (!hasManualThemeRef.current) {
+        setTheme(event.matches ? 'dark' : 'light');
+      }
+    };
+
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    if (typeof mq.addListener === 'function') {
+      mq.addListener(onChange);
+      return () => mq.removeListener?.(onChange);
+    }
+  }, []);
+
+  const cancelPendingDemo = useCallback(() => {
+    const pending = demoAbortRef.current;
+    demoAbortRef.current = null;
+    pending?.abort();
+    setDemoLoading(false);
   }, []);
 
   // Normalize stale #/play hash on fresh mount (session-only crates start empty)
@@ -166,10 +184,11 @@ export function App() {
     }
   }, []);
 
-  // Sync browser Back/Forward with view state and stop audio when returning Home
+  // Sync browser Back/Forward with view state, stopping audio on Home and cancelling any pending demo
   useEffect(() => {
     const onHashChange = () => {
       const nextView = getHashView();
+      cancelPendingDemo();
       if (nextView === 'home') {
         engineRef.current?.stop();
         setView('home');
@@ -179,21 +198,25 @@ export function App() {
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, []);
+  }, [cancelPendingDemo]);
 
-  const navigateToView = useCallback((nextView: AppView) => {
-    if (nextView === 'home') {
-      engineRef.current?.stop();
-    }
-    setView(nextView);
+  const navigateToView = useCallback(
+    (nextView: AppView) => {
+      if (nextView === 'home') {
+        cancelPendingDemo();
+        engineRef.current?.stop();
+      }
+      setView(nextView);
 
-    const targetHash = nextView === 'play' ? '#/play' : '#/';
-    if (window.location.hash !== targetHash) {
-      const url = new URL(window.location.href);
-      url.hash = targetHash;
-      window.history.pushState({}, '', url.toString());
-    }
-  }, []);
+      const targetHash = nextView === 'play' ? '#/play' : '#/';
+      if (window.location.hash !== targetHash) {
+        const url = new URL(window.location.href);
+        url.hash = targetHash;
+        window.history.pushState({}, '', url.toString());
+      }
+    },
+    [cancelPendingDemo],
+  );
 
   // Subscribe to Web Audio engine playback snapshots (StrictMode-safe)
   useEffect(() => {
@@ -232,13 +255,14 @@ export function App() {
       }
 
       if (pool.length === 0) {
-        clearPersistedRound(crate.id);
         setRound(null);
         return;
       }
 
       const poolIds = pool.map((t) => t.id);
-      const existingBag = loadShuffleBag(crate.id, nextTagGroups);
+      const bagKey = canonicalTagGroupsSignature(nextTagGroups);
+      const bags = shuffleBagsRef.current;
+      const existingBag = bags.get(bagKey) ?? [];
       const { nextTrackId, nextBag } = drawNextTrackId(
         poolIds,
         existingBag,
@@ -246,78 +270,40 @@ export function App() {
       );
 
       if (!nextTrackId) {
-        clearPersistedRound(crate.id);
         setRound(null);
         return;
       }
 
-      saveShuffleBag(crate.id, nextTagGroups, nextBag);
+      updateBoundedShuffleBag(bags, bagKey, nextBag);
       const fresh = createRound({
-        crateId: crate.id,
         revisionId: crate.revisionId,
-        trackMapHash: computeTrackMapHash(crate.manifest.tracks),
         trackId: nextTrackId,
         cueMode: nextCueMode,
         stepDurations: crate.manifest.stepDurations,
         activeTagGroups: nextTagGroups,
       });
-      savePersistedRound(fresh);
       setRoundNumber((n) => n + 1);
       setRound(fresh);
     },
     [],
   );
 
-  // Activate a crate, restoring its saved preferences and in-progress round
+  // Activate a single crate with a clean session state (nothing cached across reloads)
   const activateCrate = useCallback(
     (crate: LoadedCrate) => {
-      engineRef.current?.stop();
+      engineRef.current?.releaseActiveTrack();
       setDecodedMeta(null);
       setCoverUrl(null);
       failedDecodeIdsRef.current.clear();
+      shuffleBagsRef.current.clear();
       setRoundNotice(null);
-      setActiveCrateId(crate.id);
+      setFiltersOpen(false);
+      setActiveCrate(crate);
 
-      const prefs = loadCratePrefs(crate.id, crate.manifest.defaultCueMode);
-      const validTagSet = new Set(
-        collectCrateTags(crate.manifest.tracks).map((t) => t.tag.toLowerCase()),
-      );
-      const cleanedGroups = pruneTagGroups(prefs.tagGroups, validTagSet);
-
-      setCueMode(prefs.cueMode);
-      setTagGroups(cleanedGroups);
-
-      const currentTrackMapHash = computeTrackMapHash(crate.manifest.tracks);
-      const trackMapChanged = syncCrateTrackMapHash(crate.id, currentTrackMapHash);
-
-      const persisted = trackMapChanged ? null : loadPersistedRound(crate.id);
-      const targetTrack = persisted
-        ? crate.manifest.tracks.find((t) => t.id === persisted.trackId) ?? null
-        : null;
-      const trackIdentityMatches = Boolean(
-        persisted &&
-          targetTrack &&
-          (!persisted.trackMapHash ||
-            persisted.trackMapHash === currentTrackMapHash) &&
-          persisted.guesses.every((g) => {
-            if (g.kind !== 'guess') return true;
-            const matched = crate.manifest.tracks.find((t) => t.id === g.trackId);
-            if (!matched) return false;
-            return matched.title === g.title && matched.artist === g.artist;
-          }),
-      );
-
-      if (persisted && trackIdentityMatches) {
-        const syncedRound: RoundState = {
-          ...persisted,
-          revisionId: crate.revisionId,
-          trackMapHash: currentTrackMapHash,
-        };
-        setRoundNumber((n) => n + 1);
-        setRound(syncedRound);
-      } else {
-        startNewRound(crate, prefs.cueMode, cleanedGroups, null);
-      }
+      const initialCueMode = crate.manifest.defaultCueMode;
+      setCueMode(initialCueMode);
+      setTagGroups([]);
+      startNewRound(crate, initialCueMode, [], null);
     },
     [startNewRound],
   );
@@ -359,34 +345,23 @@ export function App() {
     activeCrateSourceForCover,
   ]);
 
-  // Persist round state on every change
-  useEffect(() => {
-    if (round) {
-      savePersistedRound(round);
-    }
-  }, [round]);
-
-  // Record stats strictly once when a round finishes
+  // Update in-memory streak strictly once when a round finishes (not persisted across reloads)
   useEffect(() => {
     if (!round || !activeCrate) return;
     if (round.status === 'playing' || round.statsRecorded) return;
 
     const won = round.status === 'won';
-    const winningStageIndex = won ? round.guesses.length - 1 : undefined;
 
     setRound((prev) => (prev ? markStatsRecorded(prev) : prev));
-
-    const nextStats = recordRoundResultLocal(
-      activeCrate.id,
-      {
-        won,
-        winningStageIndex,
-      },
-      activeCrate.stats,
-    );
-    setCrates((prev) =>
-      prev.map((c) => (c.id === activeCrate.id ? { ...c, stats: nextStats } : c)),
-    );
+    setActiveCrate((prev) => {
+      if (!prev || prev.id !== activeCrate.id) return prev;
+      return {
+        ...prev,
+        stats: {
+          currentStreak: won ? prev.stats.currentStreak + 1 : 0,
+        },
+      };
+    });
   }, [round, activeCrate]);
 
   // Decode ONLY the active track & manage cover Object URL lifecycle
@@ -623,15 +598,13 @@ export function App() {
     handleTogglePlay,
   ]);
 
-  const upsertAndActivateCrate = useCallback(
+  const handleOpenLoadModal = useCallback(() => {
+    cancelPendingDemo();
+    setLoadModalOpen(true);
+  }, [cancelPendingDemo]);
+
+  const openCrate = useCallback(
     (loaded: LoadedCrate) => {
-      setCrates((prev) => {
-        const exists = prev.some((c) => c.id === loaded.id);
-        if (exists) {
-          return prev.map((c) => (c.id === loaded.id ? loaded : c));
-        }
-        return [loaded, ...prev];
-      });
       activateCrate(loaded);
       navigateToView('play');
     },
@@ -640,9 +613,7 @@ export function App() {
 
   const handleTryDemo = async () => {
     if (demoLoading) return;
-    const existingDemo = crates.find((c) => c.id === DEMO_CRATE_ID);
-    if (existingDemo) {
-      activateCrate(existingDemo);
+    if (activeCrate?.id === DEMO_CRATE_ID) {
       navigateToView('play');
       return;
     }
@@ -653,9 +624,8 @@ export function App() {
     demoAbortRef.current = controller;
 
     try {
-      await migrateLegacyIndexedDbMetadata();
-      if (controller.signal.aborted) return;
       const demoBlob = await fetchDemoCrateZipBlob(controller.signal);
+      if (controller.signal.aborted || demoAbortRef.current !== controller) return;
       const parsed = await parseZipFile(
         demoBlob,
         'Classical Masterworks (Demo).zip',
@@ -665,17 +635,20 @@ export function App() {
       const demoCrate: LoadedCrate = {
         id: DEMO_CRATE_ID,
         revisionId: `rev-demo-${Date.now()}`,
-        isBuiltIn: true,
-        loadedAt: Date.now(),
-        sizeBytes: parsed.totalBytes,
         manifest: parsed.manifest,
-        stats: loadCrateStats(DEMO_CRATE_ID),
+        stats: createEmptyStats(),
         source: parsed.source,
       };
-      if (controller.signal.aborted) return;
-      upsertAndActivateCrate(demoCrate);
+      if (controller.signal.aborted || demoAbortRef.current !== controller) return;
+      openCrate(demoCrate);
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        controller.signal.aborted ||
+        demoAbortRef.current !== controller
+      ) {
+        return;
+      }
       setDemoError(
         err instanceof Error
           ? err.message
@@ -684,8 +657,8 @@ export function App() {
     } finally {
       if (demoAbortRef.current === controller) {
         demoAbortRef.current = null;
+        setDemoLoading(false);
       }
-      setDemoLoading(false);
     }
   };
 
@@ -718,7 +691,6 @@ export function App() {
   const handleChangeCueMode = (nextMode: CueMode) => {
     if (!activeCrate || nextMode === cueMode) return;
     setCueMode(nextMode);
-    saveCratePrefs(activeCrate.id, { cueMode: nextMode, tagGroups });
 
     if (!round || (round.status === 'playing' && round.guesses.length === 0)) {
       startNewRound(activeCrate, nextMode, tagGroups, null);
@@ -729,7 +701,6 @@ export function App() {
     if (!activeCrate) return;
     const nextGroups = normalizeTagGroups(rawNextGroups);
     setTagGroups(nextGroups);
-    saveCratePrefs(activeCrate.id, { cueMode, tagGroups: nextGroups });
 
     // Never wipe an in-progress round with guesses while assembling an AND filter
     if (!round || (round.status === 'playing' && round.guesses.length === 0)) {
@@ -742,28 +713,8 @@ export function App() {
   };
 
   const handleImportedCrate = (loaded: LoadedCrate, _report: ImportReport) => {
-    demoAbortRef.current?.abort();
-    upsertAndActivateCrate(loaded);
-  };
-
-  const handleCloseCrate = (closedId: string) => {
-    const remaining = crates.filter((c) => c.id !== closedId);
-    setCrates(remaining);
-    if (activeCrateId === closedId) {
-      engineRef.current?.stop();
-      engineRef.current?.releaseActiveTrack();
-      const next = remaining[0] ?? null;
-      if (next) {
-        activateCrate(next);
-      } else {
-        setActiveCrateId(null);
-        setRound(null);
-        setDecodedMeta(null);
-        setCoverUrl(null);
-        setCrateCoverUrl(null);
-        navigateToView('home');
-      }
-    }
+    cancelPendingDemo();
+    openCrate(loaded);
   };
 
   const hasPendingNextRoundChanges = Boolean(
@@ -782,18 +733,15 @@ export function App() {
       {view === 'home' ? (
         <HomePage
           theme={theme}
-          onChangeTheme={setTheme}
-          sessionCrates={crates}
-          activeCrateId={activeCrateId}
+          onChangeTheme={handleChangeTheme}
+          activeCrate={activeCrate}
           demoLoading={demoLoading}
           demoError={demoError}
           onTryDemo={() => void handleTryDemo()}
-          onOpenLoadModal={() => setLoadModalOpen(true)}
-          onResumeCrate={(crateId) => {
-            demoAbortRef.current?.abort();
-            const target = crates.find((c) => c.id === crateId);
-            if (target) {
-              if (target.id !== activeCrateId) activateCrate(target);
+          onOpenLoadModal={handleOpenLoadModal}
+          onResumeCrate={() => {
+            cancelPendingDemo();
+            if (activeCrate) {
               navigateToView('play');
             }
           }}
@@ -817,37 +765,13 @@ export function App() {
                   Bring your crate, guess the track
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
-                {activeCrate && (
-                  <div className="text-xs font-medium tabular-nums text-[var(--felt-ink-muted)]">
-                    {activeCrate.stats.won}/{activeCrate.stats.played} won, best streak{' '}
-                    {activeCrate.stats.bestStreak}
-                  </div>
-                )}
-                <ThemeToggle theme={theme} onChange={setTheme} />
+              <div className="flex items-center gap-2.5">
+                <ThemeToggle theme={theme} onChange={handleChangeTheme} />
               </div>
             </header>
 
-            {/* Functional crate divider tabs flush along the top of the sleeve */}
-            <CrateTabs
-              crates={crates}
-              activeCrateId={activeCrateId}
-              onSelectCrate={(id) => {
-                demoAbortRef.current?.abort();
-                const target = crates.find((c) => c.id === id);
-                if (target && id !== activeCrateId) activateCrate(target);
-              }}
-              onCloseCrate={handleCloseCrate}
-              onOpenLoadModal={() => setLoadModalOpen(true)}
-            />
-
             {/* Primary archival record sleeve */}
-            <main
-              className={[
-                'record-sleeve',
-                crates.length > 0 ? 'rounded-b-lg rounded-tr-lg' : 'rounded-lg',
-              ].join(' ')}
-            >
+            <main className="record-sleeve rounded-lg">
               {!activeCrate ? (
                 <div className="space-y-4 px-6 py-12">
                   <h1 className="font-display text-2xl font-bold text-[var(--vinyl-ink)]">
@@ -859,7 +783,7 @@ export function App() {
                   <div className="flex flex-wrap gap-2.5">
                     <button
                       type="button"
-                      onClick={() => setLoadModalOpen(true)}
+                      onClick={handleOpenLoadModal}
                       className="rounded-md bg-[var(--obi-cobalt)] px-4 py-2 text-sm font-semibold text-[var(--btn-primary-fg)] hover:bg-[var(--obi-cobalt-hover)]"
                     >
                       Load crate
@@ -873,6 +797,14 @@ export function App() {
                       {demoLoading ? 'Opening demo…' : 'Try demo crate'}
                     </button>
                   </div>
+                  {demoError && (
+                    <p
+                      role="alert"
+                      className="rounded-md border border-[var(--stylus-red)] bg-[var(--surface-elevated)] px-3.5 py-2.5 text-xs font-medium text-[var(--stylus-red)]"
+                    >
+                      {demoError}
+                    </p>
+                  )}
                 </div>
               ) : (
                 <>
@@ -901,7 +833,7 @@ export function App() {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2.5 sm:shrink-0 sm:flex-nowrap">
+                    <div className="flex flex-wrap items-center gap-2 sm:shrink-0 sm:flex-nowrap">
                       <div
                         className={[
                           'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold tabular-nums',
@@ -909,7 +841,6 @@ export function App() {
                             ? 'border-[var(--artist-ochre)]/35 bg-[var(--ochre-wash)] text-[var(--vinyl-ink)]'
                             : 'border-[var(--sleeve-rule)] bg-[var(--sleeve-inset)] text-[var(--vinyl-ink-muted)]',
                         ].join(' ')}
-                        aria-label={`Current streak ${activeCrate.stats.currentStreak}, best streak ${activeCrate.stats.bestStreak}`}
                       >
                         <Flame
                           className={[
@@ -923,26 +854,37 @@ export function App() {
                         <span>Streak {activeCrate.stats.currentStreak}</span>
                       </div>
 
-                      <button
-                        type="button"
-                        aria-expanded={filtersOpen}
-                        aria-controls="crate-filter-drawer"
-                        onClick={() => setFiltersOpen((v) => !v)}
-                        className={[
-                          'inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors',
-                          filtersOpen
-                            ? 'border-[var(--vinyl-ink)] bg-[var(--vinyl-ink)] text-[var(--sleeve-paper)]'
-                            : 'border-[var(--sleeve-rule-strong)] bg-[var(--sleeve-paper)] text-[var(--vinyl-ink)] hover:border-[var(--vinyl-ink)]',
-                        ].join(' ')}
-                      >
-                        <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Filters & mode</span>
-                        {activeFilterCount > 0 && (
-                          <span className="rounded bg-[var(--obi-cobalt)] px-1.5 py-0.5 text-[11px] font-bold leading-none text-[var(--btn-primary-fg)] tabular-nums">
-                            {activeFilterCount}
-                          </span>
-                        )}
-                      </button>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          aria-expanded={filtersOpen}
+                          aria-controls={filtersOpen ? 'crate-filter-drawer' : undefined}
+                          onClick={() => setFiltersOpen((v) => !v)}
+                          className={[
+                            'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold transition-colors',
+                            filtersOpen
+                              ? 'border-[var(--vinyl-ink)] bg-[var(--vinyl-ink)] text-[var(--sleeve-paper)]'
+                              : 'border-[var(--sleeve-rule-strong)] bg-[var(--sleeve-paper)] text-[var(--vinyl-ink)] hover:border-[var(--vinyl-ink)]',
+                          ].join(' ')}
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Filters & mode</span>
+                          {activeFilterCount > 0 && (
+                            <span className="rounded bg-[var(--obi-cobalt)] px-1.5 py-0.5 text-[11px] font-bold leading-none text-[var(--btn-primary-fg)] tabular-nums">
+                              {activeFilterCount}
+                            </span>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleOpenLoadModal}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-[var(--sleeve-rule-strong)] bg-[var(--sleeve-paper)] px-2.5 py-1.5 text-xs font-semibold text-[var(--vinyl-ink)] transition-colors hover:border-[var(--vinyl-ink)]"
+                        >
+                          <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Load crate</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -1154,10 +1096,8 @@ export function App() {
 
       {loadModalOpen && (
         <LoadCrateModal
-          crates={crates}
           onClose={() => setLoadModalOpen(false)}
           onImported={handleImportedCrate}
-          onCloseCrate={handleCloseCrate}
         />
       )}
     </>
